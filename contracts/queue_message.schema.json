@@ -1,25 +1,28 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "SIFIQueueMessage",
+  "title": "SifiQueueMessage",
   "type": "object",
   "required": [
-    "schema_version",
+    "job_id",
     "direction",
     "tenant_id",
-    "connection_id",
-    "idempotency_key",
     "channel_type",
-    "chat_id"
+    "channel_connection_id",
+    "external_user_id",
+    "text",
+    "timestamp"
   ],
   "properties": {
-    "schema_version": { "type": "string", "const": "2.0" },
+    "job_id": { "type": "string" },
     "direction": { "type": "string", "enum": ["inbound", "outbound"] },
     "tenant_id": { "type": "string", "format": "uuid" },
-    "connection_id": { "type": "string", "format": "uuid" },
+    "channel_type": { "type": "string", "enum": ["telegram", "slack", "discord", "whatsapp"] },
+    "channel_connection_id": { "type": "string", "format": "uuid" },
+    "external_user_id": { "type": "string" },
+    "external_chat_id": { "type": "string" },
     "idempotency_key": { "type": "string", "minLength": 8, "maxLength": 128 },
-    "channel_type": { "type": "string", "enum": ["telegram"] },
-    "chat_id": { "type": "string", "minLength": 1 },
     "text": { "type": "string" },
+    "metadata": { "type": "object" },
     "model_policy": {
       "type": "object",
       "additionalProperties": false,
@@ -28,7 +31,8 @@
         "max_context_turns": { "type": "integer", "minimum": 1, "maximum": 100 },
         "max_output_tokens": { "type": "integer", "minimum": 64, "maximum": 4096 }
       }
-    }
+    },
+    "timestamp": { "type": "string", "format": "date-time" }
   },
   "additionalProperties": false
 }
