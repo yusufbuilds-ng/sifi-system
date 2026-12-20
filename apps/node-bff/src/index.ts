@@ -124,7 +124,7 @@ app.post("/webhooks/telegram", async (req, res) => {
   }
 
     const channelConnectionId =
-      process.env.DEFAULT_CHANNEL_CONNECTION_ID ??
+      process.env.DEFAULT_CHANNEL_CONNECTION_ID?.trim() ||
       (() => { throw new Error("Missing DEFAULT_CHANNEL_CONNECTION_ID"); })();
 
     const resolved = await resolveTelegramTenantId(channelConnectionId);

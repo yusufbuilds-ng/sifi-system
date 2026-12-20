@@ -36,6 +36,8 @@ services:
       context: ./apps/node-bff
       dockerfile: Dockerfile
     container_name: sifi-node-bff
+    env_file:
+      - .env
     environment:
       NODE_PORT: 4000
       REDIS_HOST: redis
@@ -48,6 +50,7 @@ services:
       DEFAULT_CHANNEL_CONNECTION_ID: ${DEFAULT_CHANNEL_CONNECTION_ID}
       DEFAULT_TENANT_ID: ${DEFAULT_TENANT_ID}
       SESSION_BOOTSTRAP_KEY: ${SESSION_BOOTSTRAP_KEY}
+      TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     ports:
