@@ -40,6 +40,11 @@ services:
       NODE_PORT: 4000
       REDIS_HOST: redis
       REDIS_PORT: 6379
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB}
+      SIFI_INGRESS_DB_USER: ${SIFI_INGRESS_DB_USER}
+      SIFI_INGRESS_DB_PASSWORD: ${SIFI_INGRESS_DB_PASSWORD}
     ports:
       - "127.0.0.1:4000:4000"
     depends_on:
@@ -63,6 +68,11 @@ services:
     environment:
       REDIS_HOST: redis
       REDIS_PORT: 6379
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB}
+      SIFI_CORE_DB_USER: ${SIFI_CORE_DB_USER}
+      SIFI_CORE_DB_PASSWORD: ${SIFI_CORE_DB_PASSWORD}
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
