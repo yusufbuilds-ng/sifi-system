@@ -52,7 +52,7 @@ app.post("/webhooks/telegram", async (req, res) => {
   const payload = {
     job_id: jobId,
     direction: "inbound",
-    tenant_id: "11111111-1111-1111-1111-111111111111",
+    tenant_id: process.env.DEFAULT_TENANT_ID ?? (() => { throw new Error("Missing DEFAULT_TENANT_ID"); })(),
     channel_type: "telegram",
     channel_connection_id: process.env.DEFAULT_CHANNEL_CONNECTION_ID ?? (() => { throw new Error("Missing DEFAULT_CHANNEL_CONNECTION_ID"); })(),
     external_user_id: String(msg.from?.id ?? "unknown"),
