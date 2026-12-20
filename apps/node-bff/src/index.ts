@@ -8,7 +8,7 @@ import crypto from "node:crypto";
 import express from "express";
 import { Queue } from "bullmq";
 import { startOutboundWorker } from "./outboundWorker.js";
-import { resolveTelegramConnectionBySecret, resolveTelegramTenantId } from "./tenantResolver.js";
+import { resolveTelegramTenantId } from "./tenantResolver.js";
 
 const app = express();
 app.use(express.json({ limit: "256kb" }));
@@ -37,12 +37,7 @@ app.get("/health", (_req, res) => {
 
 app.post("/webhooks/telegram", async (req, res) => {
   const headerSecret = req.header("x-telegram-bot-api-secret-token");
-  if (!headerSecret) {
-    return res.status(401).json({ ok: false, error: "unauthorized" });
-  }
-  const perBotConn = await resolveTelegramConnectionBySecret(headerSecret);
-  const legacyOk = process.env.ALLOW_LEGACY_SINGLE_BOT_FALLBACK === "true" && verifyTelegramSecret(headerSecret);
-  if (!perBotConn && !legacyOk) {
+  if (!verifyTelegramSecret(headerSecret)) {
     return res.status(401).json({ ok: false, error: "unauthorized" });
   }
 
@@ -54,23 +49,15 @@ app.post("/webhooks/telegram", async (req, res) => {
     return res.status(200).json({ ok: true, ignored: true });
   }
 
-    let channelConnectionId = perBotConn?.connectionId ?? "";
-    let resolvedTenantId = perBotConn?.tenantId ?? "";
-    let isActive = perBotConn?.isActive ?? false;
+    const channelConnectionId =
+      process.env.DEFAULT_CHANNEL_CONNECTION_ID ??
+      (() => { throw new Error("Missing DEFAULT_CHANNEL_CONNECTION_ID"); })();
 
-    if (!perBotConn) {
-      channelConnectionId =
-        process.env.DEFAULT_CHANNEL_CONNECTION_ID ??
-        (() => { throw new Error("Missing DEFAULT_CHANNEL_CONNECTION_ID"); })();
-      const fallback = await resolveTelegramTenantId(channelConnectionId);
-      if (!fallback) {
-        return res.status(404).json({ ok: false, error: "unknown_channel_connection" });
-      }
-      resolvedTenantId = fallback.tenantId;
-      isActive = fallback.isActive;
+    const resolved = await resolveTelegramTenantId(channelConnectionId);
+    if (!resolved) {
+      return res.status(404).json({ ok: false, error: "unknown_channel_connection" });
     }
-
-    if (!isActive) {
+    if (!resolved.isActive) {
       return res.status(403).json({ ok: false, error: "inactive_channel_connection" });
     }
 
@@ -78,7 +65,7 @@ app.post("/webhooks/telegram", async (req, res) => {
     const payload = {
       job_id: jobId,
       direction: "inbound",
-      tenant_id: resolvedTenantId,
+      tenant_id: resolved.tenantId,
       channel_type: "telegram",
       channel_connection_id: channelConnectionId,
     external_user_id: String(msg.from?.id ?? "unknown"),
