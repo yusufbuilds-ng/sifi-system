@@ -140,7 +140,7 @@ async function sendTelegramMessage(
 }
 
 export function startOutboundWorker(): Worker<OutboundJobData> {
-  const host = process.env.REDIS_HOST ?? (() => { throw new Error("Missing REDIS_HOST"); })(),
+  const host = process.env.REDIS_HOST ?? (() => { throw new Error("Missing REDIS_HOST"); })();
   const port = Number(process.env.REDIS_PORT || "6379");
   const deliveryEnabled = process.env.TELEGRAM_DELIVERY_ENABLED === "true";
   const pool = createPgPool();
