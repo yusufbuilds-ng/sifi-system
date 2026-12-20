@@ -149,6 +149,7 @@ app.post("/webhooks/telegram", async (req, res) => {
   };
 
   await inboundQueue.add("telegram.message", {
+    ...payload,
     provider: "telegram",
     event_id: String(payload.job_id ?? jobId),
     external_chat_id: String(payload.external_chat_id ?? "unknown"),
