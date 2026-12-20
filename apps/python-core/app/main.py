@@ -279,28 +279,48 @@ async def handle_inbound(job, token):
                 logger.warning("Outbound claim ack failed: %s", exc)
         return {"status": "binding_handled", "claimed": bool(claim_result.get("claimed"))}
 
-    history = await asyncio.to_thread(persist_turn_and_fetch_context, data, 6)
-    reply_text = await asyncio.to_thread(generate_reply, data, history)
-    await asyncio.to_thread(persist_assistant_turn, data, reply_text)
+    job_id = str(getattr(job, "id", "") or data.get("job_id") or "")
+    raw_chat_id = str(data.get("external_chat_id") or "").strip()
+    conn_id = _valid_uuid(data.get("channel_connection_id"))
+    tenant_id = _valid_uuid(data.get("tenant_id"))
+    try:
+        history = await asyncio.to_thread(persist_turn_and_fetch_context, data, 6)
+        reply_text = await asyncio.to_thread(generate_reply, data, history)
+        await asyncio.to_thread(persist_assistant_turn, data, reply_text)
+    except Exception as exc:
+        logger.exception("Inbound turn/reply failed job_id=%s: %s", job_id, exc)
+        raise
 
-    if outbound_queue is not None:
-        out_payload = {
-            "job_id": data.get("job_id"),
-            "direction": "outbound",
-            "tenant_id": _valid_uuid(data.get("tenant_id")),
-            "channel_type": "telegram",
-            "channel_connection_id": _valid_uuid(data.get("channel_connection_id")),
-            "external_chat_id": str(data.get("external_chat_id", "")),
-            "text": reply_text,
-        }
-        try:
-            await outbound_queue.add(
-                "telegram.reply",
-                out_payload,
-                {"jobId": f"out-{data.get('job_id')}"},
-            )
-        except TypeError:
+    if outbound_queue is None or not raw_chat_id or not conn_id or not tenant_id:
+        logger.warning(
+            "Skipping outbound enqueue job_id=%s queue=%s chat_id=%s conn_id=%s tenant_id=%s",
+            job_id,
+            outbound_queue is not None,
+            raw_chat_id,
+            conn_id,
+            tenant_id,
+        )
+        return {"status": "skipped_outbound"}
+
+    out_job_id = f"out-{job_id.removeprefix('tg-')}" if job_id else None
+    out_payload = {
+        "job_id": job_id,
+        "direction": "outbound",
+        "tenant_id": tenant_id,
+        "channel_type": "telegram",
+        "channel_connection_id": conn_id,
+        "external_chat_id": raw_chat_id,
+        "text": reply_text,
+    }
+    try:
+        if out_job_id:
+            await outbound_queue.add("telegram.reply", out_payload, {"jobId": out_job_id})
+        else:
             await outbound_queue.add("telegram.reply", out_payload)
+        logger.info("Enqueued outbound job_id=%s chat_id=%s", out_job_id, raw_chat_id)
+    except Exception as exc:
+        logger.exception("Outbound enqueue failed job_id=%s: %s", out_job_id, exc)
+        raise
     return {"status": "ok"}
 
 @asynccontextmanager
