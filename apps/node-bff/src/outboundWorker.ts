@@ -4,7 +4,6 @@ dns.setDefaultResultOrder("ipv4first");
 if (typeof net.setDefaultAutoSelectFamily === "function") {
   net.setDefaultAutoSelectFamily(false);
 }
-import dns from "node:dns";
 dns.setDefaultResultOrder("ipv4first");
 import crypto from "node:crypto";
 import { Worker, type Job } from "bullmq";
@@ -31,7 +30,7 @@ interface ChannelRow {
   is_active: boolean;
 }
 
-function createPgPool(): Pool {
+export function createPgPool(): Pool {
   if (process.env.DATABASE_URL) {
     return new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
   }

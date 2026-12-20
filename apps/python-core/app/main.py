@@ -1,3 +1,4 @@
+import re
 import asyncio
 import json
 import logging
@@ -195,9 +196,88 @@ def generate_reply(data: dict, history: list[dict]) -> str:
     return f"[sifi-core ready | ctx={turns_seen}] Received: {text[:400]}"
 
 
+
+LINK_CODE_RE = re.compile(r"\b(SIFI-[A-Z]{2}-\d{6})\b", re.IGNORECASE)
+
+def _core_conninfo() -> str:
+    host = os.getenv("PG_HOST", "postgres")
+    port = os.getenv("PG_PORT", "5432")
+    db = os.getenv("POSTGRES_DB", "sifi_db")
+    user = os.getenv("SIFI_CORE_DB_USER")
+    pw = os.getenv("SIFI_CORE_DB_PASSWORD")
+    if not user or not pw:
+        raise RuntimeError("Missing SIFI_CORE_DB_USER or SIFI_CORE_DB_PASSWORD")
+    return f"host={host} port={port} dbname={db} user={user} password={pw} connect_timeout=5"
+
+def claim_binding_from_inbound(data: dict) -> dict | None:
+    text = str(data.get("text") or "")
+    raw_code = str(data.get("link_code") or "")
+    match = LINK_CODE_RE.search(raw_code or text)
+    if not match:
+        return None
+    if not raw_code and "/link" not in text.lower():
+        return None
+
+    link_code = match.group(1).upper()
+    channel_type = str(data.get("channel_type") or data.get("provider") or "telegram").lower()
+    chat_id = str(data.get("external_chat_id") or "").strip()
+    user_id = str(data.get("external_user_id") or "unknown").strip() or "unknown"
+    if not chat_id:
+        return {"claimed": False, "status": "ignored"}
+
+    with psycopg.connect(_core_conninfo()) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT binding_id, tenant_id, status FROM public.claim_channel_binding(%s, %s, %s, %s)",
+                (link_code, channel_type, chat_id, user_id),
+            )
+            row = cur.fetchone()
+        conn.commit()
+
+    if not row:
+        return {"claimed": False, "status": "blind_noop"}
+    return {
+        "claimed": True,
+        "binding_id": str(row[0]),
+        "tenant_id": str(row[1]),
+        "status": str(row[2]),
+    }
+
 async def handle_inbound(job, token):
     data = getattr(job, "data", {}) or {}
     logger.info("Processing inbound job id=%s", getattr(job, "id", None))
+
+    claim_result = await asyncio.to_thread(claim_binding_from_inbound, data)
+    if claim_result is not None:
+        conn_id = _valid_uuid(data.get("channel_connection_id"))
+        tenant_id = claim_result.get("tenant_id") or _valid_uuid(data.get("tenant_id"))
+        logger.info(
+            "Binding claim handled job_id=%s claimed=%s tenant_id=%s binding_id=%s",
+            getattr(job, "id", None),
+            bool(claim_result.get("claimed")),
+            tenant_id,
+            claim_result.get("binding_id"),
+        )
+        if outbound_queue is not None and conn_id and tenant_id and data.get("external_chat_id"):
+            msg = (
+                "Channel binding confirmed."
+                if claim_result.get("claimed")
+                else "Unable to process link code with the current channel state."
+            )
+            out_payload = {
+                "job_id": str(getattr(job, "id", "") or data.get("job_id") or ""),
+                "direction": "outbound",
+                "tenant_id": tenant_id,
+                "channel_type": str(data.get("channel_type") or data.get("provider") or "telegram"),
+                "channel_connection_id": conn_id,
+                "external_chat_id": str(data.get("external_chat_id", "")),
+                "text": msg,
+            }
+            try:
+                await outbound_queue.add("telegram.reply", out_payload)
+            except Exception as exc:
+                logger.warning("Outbound claim ack failed: %s", exc)
+        return {"status": "binding_handled", "claimed": bool(claim_result.get("claimed"))}
 
     history = await asyncio.to_thread(persist_turn_and_fetch_context, data, 6)
     reply_text = await asyncio.to_thread(generate_reply, data, history)
