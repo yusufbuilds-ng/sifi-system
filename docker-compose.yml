@@ -1,0 +1,83 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: sifi-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sifi}
+      POSTGRES_USER: ${POSTGRES_USER:-sifi_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_dev_change_me}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - sifi_pgdata:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sifi_admin} -d ${POSTGRES_DB:-sifi}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: sifi-redis
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - sifi_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  node-bff:
+    build:
+      context: ./apps/node-bff
+      dockerfile: Dockerfile
+    container_name: sifi-node-bff
+    environment:
+      NODE_PORT: 4000
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+    ports:
+      - "127.0.0.1:4000:4000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    develop:
+      watch:
+        - action: sync
+          path: ./apps/node-bff/src
+          target: /app/src
+        - action: rebuild
+          path: ./apps/node-bff/package.json
+
+  python-core:
+    build:
+      context: ./apps/python-core
+      dockerfile: Dockerfile
+    container_name: sifi-python-core
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    develop:
+      watch:
+        - action: sync
+          path: ./apps/python-core/app
+          target: /app/app
+        - action: rebuild
+          path: ./apps/python-core/requirements.txt
+
+volumes:
+  sifi_pgdata:
+  sifi_redisdata:

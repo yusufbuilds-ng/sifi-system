@@ -1,0 +1,89 @@
+import dns from "node:dns";
+import net from "node:net";
+dns.setDefaultResultOrder("ipv4first");
+if (typeof net.setDefaultAutoSelectFamily === "function") {
+  net.setDefaultAutoSelectFamily(false);
+}
+import crypto from "node:crypto";
+import express from "express";
+import { Queue } from "bullmq";
+import { startOutboundWorker } from "./outboundWorker.js";
+
+const app = express();
+app.use(express.json({ limit: "256kb" }));
+
+const connection = {
+  host: process.env.REDIS_HOST || "redis",
+  port: Number(process.env.REDIS_PORT || 6379),
+};
+
+const inboundQueue = new Queue("sifi-inbound", { connection });
+const outboundWorker = startOutboundWorker();
+const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET || "";
+
+function verifyTelegramSecret(headerVal: string | undefined): boolean {
+  if (!webhookSecret) return false;
+  if (!headerVal) return false;
+  const a = Buffer.from(headerVal, "utf8");
+  const b = Buffer.from(webhookSecret, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+app.get("/health", (_req, res) => {
+  res.json({ ok: true, service: "node-bff" });
+});
+
+app.post("/webhooks/telegram", async (req, res) => {
+  const headerSecret = req.header("x-telegram-bot-api-secret-token");
+  if (!verifyTelegramSecret(headerSecret)) {
+    return res.status(401).json({ ok: false, error: "unauthorized" });
+  }
+
+  const update = req.body ?? {};
+  const msg = update.message ?? {};
+  const text = typeof msg.text === "string" ? msg.text.trim() : "";
+
+  if (!text) {
+    return res.status(200).json({ ok: true, ignored: true });
+  }
+
+  const jobId = String(update.update_id ?? Date.now());
+  const payload = {
+    job_id: jobId,
+    direction: "inbound",
+    tenant_id: "11111111-1111-1111-1111-111111111111",
+    channel_type: "telegram",
+    channel_connection_id: "22222222-2222-2222-2222-222222222222",
+    external_user_id: String(msg.from?.id ?? "unknown"),
+    external_chat_id: String(msg.chat?.id ?? "unknown"),
+    text,
+    timestamp: new Date().toISOString(),
+  };
+
+  await inboundQueue.add("telegram.message", payload, {
+    jobId: `tg-${jobId}`,
+    attempts: 3,
+    backoff: { type: "exponential", delay: 1000 },
+    removeOnComplete: 500,
+    removeOnFail: 1000,
+  });
+
+  return res.status(200).json({ queued: true, job_id: payload.job_id });
+});
+
+const port = Number(process.env.NODE_PORT || 4000);
+const server = app.listen(port, () => {
+  console.log(`node-bff listening on :${port}`);
+});
+
+async function shutdown(signal: string) {
+  console.log(`[node-bff] shutting down (${signal})`);
+  server.close();
+  await outboundWorker.close();
+  await inboundQueue.close();
+  process.exit(0);
+}
+
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));

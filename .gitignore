@@ -1,0 +1,18 @@
+.env
+*.pyc
+__pycache__/
+node_modules/
+
+# SIFI local & runtime artifacts
+.env
+.env.*
+!.env.example
+docker-compose.override.yml
+node_modules/
+dist/
+build/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.DS_Store

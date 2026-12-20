@@ -1,0 +1,197 @@
+import crypto from "node:crypto";
+import { Worker, type Job } from "bullmq";
+import { Pool } from "pg";
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface OutboundJobData {
+  job_id?: string;
+  direction?: string;
+  tenant_id?: string;
+  channel_type?: string;
+  channel_connection_id?: string;
+  external_chat_id?: string;
+  text?: string;
+}
+
+interface ChannelRow {
+  id: string;
+  tenant_id: string;
+  channel_type: string;
+  encrypted_credentials: string;
+  is_active: boolean;
+}
+
+function createPgPool(): Pool {
+  if (process.env.DATABASE_URL) {
+    return new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
+  }
+  return new Pool({
+    host: process.env.POSTGRES_HOST || "postgres",
+    port: Number(process.env.POSTGRES_PORT || "5432"),
+    database: process.env.POSTGRES_DB || "sifi",
+    user: process.env.POSTGRES_USER || "sifi_node",
+    password: process.env.POSTGRES_PASSWORD || "",
+    max: 5,
+  });
+}
+
+function decryptBotToken(ciphertext: string): string {
+  const key = Buffer.from(process.env.CHANNEL_CREDENTIALS_KEY || "", "hex");
+  if (key.length !== 32) {
+    throw new Error("CHANNEL_CREDENTIALS_KEY must be 32-byte hex");
+  }
+  const parts = ciphertext.split(":");
+  if (parts.length !== 3) {
+    throw new Error("Malformed encrypted_credentials format");
+  }
+  const [ivHex, tagHex, encHex] = parts;
+  const decipher = crypto.createDecipheriv(
+    "aes-256-gcm",
+    key,
+    Buffer.from(ivHex, "hex")
+  );
+  decipher.setAuthTag(Buffer.from(tagHex, "hex"));
+  return Buffer.concat([
+    decipher.update(Buffer.from(encHex, "hex")),
+    decipher.final(),
+  ])
+    .toString("utf8")
+    .trim();
+}
+
+async function fetchActiveTelegramConnection(
+  pool: Pool,
+  tenantId: string,
+  connectionId: string
+): Promise<ChannelRow> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SET LOCAL ROLE sifi_node");
+    await client.query("SELECT set_config('app.tenant_id', $1, true)", [
+      tenantId,
+    ]);
+    const res = await client.query<ChannelRow>(
+      `SELECT id, tenant_id, channel_type, encrypted_credentials, is_active
+       FROM channel_connections
+       WHERE id = $1 AND tenant_id = $2 AND channel_type = 'telegram'
+       LIMIT 1`,
+      [connectionId, tenantId]
+    );
+    await client.query("COMMIT");
+    const row = res.rows[0];
+    if (!row || !row.is_active) {
+      throw new Error("Active Telegram channel_connection not found for tenant");
+    }
+    return row;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+async function sendTelegramMessage(
+  botToken: string,
+  chatId: string,
+  text: string
+): Promise<void> {
+  const endpoint = new URL(
+    `https://api.telegram.org/bot${botToken}/sendMessage`
+  );
+  if (endpoint.hostname !== "api.telegram.org" || endpoint.protocol !== "https:") {
+    throw new Error("Blocked non-Telegram egress target");
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const resp = await fetch(endpoint.toString(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+        disable_web_page_preview: true,
+      }),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      throw new Error(`Telegram API HTTP ${resp.status}`);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "unknown egress error";
+    throw new Error(msg.replace(/bot[^/\s]+/g, "bot[REDACTED]"));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function startOutboundWorker(): Worker<OutboundJobData> {
+  const host = process.env.REDIS_HOST || "redis";
+  const port = Number(process.env.REDIS_PORT || "6379");
+  const deliveryEnabled = process.env.TELEGRAM_DELIVERY_ENABLED === "true";
+  const pool = createPgPool();
+
+  const worker = new Worker<OutboundJobData>(
+    "sifi-outbound",
+    async (job: Job<OutboundJobData>) => {
+      const data = job.data || {};
+      const tenantId = typeof data.tenant_id === "string" ? data.tenant_id : "";
+      const connectionId =
+        typeof data.channel_connection_id === "string"
+          ? data.channel_connection_id
+          : "";
+      const chatId =
+        typeof data.external_chat_id === "string" ? data.external_chat_id : "";
+      const text = typeof data.text === "string" ? data.text.slice(0, 4096) : "";
+
+      if (
+        !UUID_RE.test(tenantId) ||
+        !UUID_RE.test(connectionId) ||
+        !chatId ||
+        chatId === "unknown"
+      ) {
+        throw new Error(`Invalid outbound payload on job ${job.id}`);
+      }
+
+      if (!deliveryEnabled) {
+        console.log(
+          `[outbound-dry-run] job=${job.id} tenant=${tenantId} conn=${connectionId} chat=${chatId} text=${JSON.stringify(text)}`
+        );
+        return { delivered: false, mode: "dry-run" };
+      }
+
+      const conn = await fetchActiveTelegramConnection(
+        pool,
+        tenantId,
+        connectionId
+      );
+      const token = decryptBotToken(conn.encrypted_credentials);
+      await sendTelegramMessage(token, chatId, text);
+      return { delivered: true, mode: "telegram" };
+    },
+    {
+      connection: { host, port },
+      concurrency: 2,
+      removeOnComplete: { count: 500 },
+      removeOnFail: { count: 1000 },
+    }
+  );
+
+  worker.on("failed", (job, err) => {
+    const safeMsg = (err?.message || "error").replace(
+      /bot[^/\s]+/g,
+      "bot[REDACTED]"
+    );
+    console.error(`[outbound-worker] failed job=${job?.id}: ${safeMsg}`);
+  });
+
+  worker.on("closed", async () => {
+    await pool.end().catch(() => {});
+  });
+
+  return worker;
+}
