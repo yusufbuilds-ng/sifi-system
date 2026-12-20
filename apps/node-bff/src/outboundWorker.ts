@@ -39,8 +39,8 @@ function createPgPool(): Pool {
     host: process.env.POSTGRES_HOST || "postgres",
     port: Number(process.env.POSTGRES_PORT || "5432"),
     database: process.env.POSTGRES_DB || "sifi",
-    user: process.env.POSTGRES_USER ?? (() => { throw new Error("Missing POSTGRES_USER"); })(),
-    password: process.env.POSTGRES_PASSWORD ?? (() => { throw new Error("Missing POSTGRES_PASSWORD"); })(),
+    user: process.env.SIFI_INGRESS_DB_USER ?? (() => { throw new Error("Missing SIFI_INGRESS_DB_USER"); })(),
+    password: process.env.SIFI_INGRESS_DB_PASSWORD ?? (() => { throw new Error("Missing POSTGRES_PASSWORD"); })(),
     max: 5,
   });
 }
