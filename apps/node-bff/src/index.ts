@@ -8,6 +8,7 @@ import crypto from "node:crypto";
 import express from "express";
 import { Queue } from "bullmq";
 import { startOutboundWorker } from "./outboundWorker.js";
+import { resolveTelegramTenantId } from "./tenantResolver.js";
 
 const app = express();
 app.use(express.json({ limit: "256kb" }));
@@ -48,13 +49,25 @@ app.post("/webhooks/telegram", async (req, res) => {
     return res.status(200).json({ ok: true, ignored: true });
   }
 
-  const jobId = String(update.update_id ?? Date.now());
-  const payload = {
-    job_id: jobId,
-    direction: "inbound",
-    tenant_id: process.env.DEFAULT_TENANT_ID ?? (() => { throw new Error("Missing DEFAULT_TENANT_ID"); })(),
-    channel_type: "telegram",
-    channel_connection_id: process.env.DEFAULT_CHANNEL_CONNECTION_ID ?? (() => { throw new Error("Missing DEFAULT_CHANNEL_CONNECTION_ID"); })(),
+    const channelConnectionId =
+      process.env.DEFAULT_CHANNEL_CONNECTION_ID ??
+      (() => { throw new Error("Missing DEFAULT_CHANNEL_CONNECTION_ID"); })();
+
+    const resolved = await resolveTelegramTenantId(channelConnectionId);
+    if (!resolved) {
+      return res.status(404).json({ ok: false, error: "unknown_channel_connection" });
+    }
+    if (!resolved.isActive) {
+      return res.status(403).json({ ok: false, error: "inactive_channel_connection" });
+    }
+
+    const jobId = String(update.update_id ?? Date.now());
+    const payload = {
+      job_id: jobId,
+      direction: "inbound",
+      tenant_id: resolved.tenantId,
+      channel_type: "telegram",
+      channel_connection_id: channelConnectionId,
     external_user_id: String(msg.from?.id ?? "unknown"),
     external_chat_id: String(msg.chat?.id ?? "unknown"),
     text,
