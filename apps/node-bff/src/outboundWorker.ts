@@ -39,8 +39,8 @@ function createPgPool(): Pool {
     host: process.env.POSTGRES_HOST || "postgres",
     port: Number(process.env.POSTGRES_PORT || "5432"),
     database: process.env.POSTGRES_DB || "sifi",
-    user: process.env.POSTGRES_USER || "sifi_node",
-    password: process.env.POSTGRES_PASSWORD || "",
+    user: process.env.SIFI_INGRESS_DB_USER ?? (() => { throw new Error("Missing SIFI_INGRESS_DB_USER"); })(),
+    password: process.env.SIFI_INGRESS_DB_PASSWORD ?? (() => { throw new Error("Missing POSTGRES_PASSWORD"); })(),
     max: 5,
   });
 }
@@ -77,7 +77,7 @@ async function fetchActiveTelegramConnection(
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    await client.query("SET LOCAL ROLE sifi_node");
+    if (process.env.PG_SET_ROLE) { await client.query("SET LOCAL ROLE " + process.env.PG_SET_ROLE.replace(/[^a-zA-Z0-9_]/g, "")); }
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [
       tenantId,
     ]);
@@ -140,7 +140,7 @@ async function sendTelegramMessage(
 }
 
 export function startOutboundWorker(): Worker<OutboundJobData> {
-  const host = process.env.REDIS_HOST || "redis";
+  const host = process.env.REDIS_HOST ?? (() => { throw new Error("Missing REDIS_HOST"); })();
   const port = Number(process.env.REDIS_PORT || "6379");
   const deliveryEnabled = process.env.TELEGRAM_DELIVERY_ENABLED === "true";
   const pool = createPgPool();

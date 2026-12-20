@@ -13,13 +13,13 @@ const app = express();
 app.use(express.json({ limit: "256kb" }));
 
 const connection = {
-  host: process.env.REDIS_HOST || "redis",
+  host: process.env.REDIS_HOST ?? (() => { throw new Error("Missing REDIS_HOST"); })(),
   port: Number(process.env.REDIS_PORT || 6379),
 };
 
 const inboundQueue = new Queue("sifi-inbound", { connection });
 const outboundWorker = startOutboundWorker();
-const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET || "";
+const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET ?? "";
 
 function verifyTelegramSecret(headerVal: string | undefined): boolean {
   if (!webhookSecret) return false;
@@ -54,7 +54,7 @@ app.post("/webhooks/telegram", async (req, res) => {
     direction: "inbound",
     tenant_id: "11111111-1111-1111-1111-111111111111",
     channel_type: "telegram",
-    channel_connection_id: "22222222-2222-2222-2222-222222222222",
+    channel_connection_id: process.env.DEFAULT_CHANNEL_CONNECTION_ID ?? (() => { throw new Error("Missing DEFAULT_CHANNEL_CONNECTION_ID"); })(),
     external_user_id: String(msg.from?.id ?? "unknown"),
     external_chat_id: String(msg.chat?.id ?? "unknown"),
     text,

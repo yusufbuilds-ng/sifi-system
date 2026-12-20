@@ -18,8 +18,8 @@ QUEUE_OPTS = {"connection": {"host": REDIS_HOST, "port": REDIS_PORT}}
 PG_HOST = os.getenv("PG_HOST", "postgres")
 PG_PORT = int(os.getenv("PG_PORT", "5432"))
 PG_DB = os.getenv("POSTGRES_DB", "sifi")
-PG_USER = os.getenv("SIFI_PYTHON_USER", "sifi_python")
-PG_PASSWORD = os.getenv("SIFI_PYTHON_PASSWORD", "change_me_python")
+PG_USER = os.environ["SIFI_CORE_DB_USER"]
+PG_PASSWORD = os.environ["SIFI_CORE_DB_PASSWORD"]
 
 outbound_queue: Queue | None = None
 worker: Worker | None = None

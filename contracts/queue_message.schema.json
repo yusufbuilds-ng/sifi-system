@@ -20,8 +20,19 @@
     "channel_connection_id": { "type": "string", "format": "uuid" },
     "external_user_id": { "type": "string" },
     "external_chat_id": { "type": "string" },
+    "idempotency_key": { "type": "string", "minLength": 8, "maxLength": 128 },
     "text": { "type": "string" },
     "metadata": { "type": "object" },
+    "model_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": { "type": "string", "minLength": 1 },
+        "max_context_turns": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "max_output_tokens": { "type": "integer", "minimum": 64, "maximum": 4096 }
+      }
+    },
     "timestamp": { "type": "string", "format": "date-time" }
-  }
+  },
+  "additionalProperties": false
 }
