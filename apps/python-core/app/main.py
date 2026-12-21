@@ -309,7 +309,7 @@ async def handle_inbound(job, token):
         "job_id": job_id,
         "direction": "outbound",
         "tenant_id": tenant_id,
-        "channel_type": "telegram",
+        "channel_type": str(data.get("channel_type") or "telegram"),
         "channel_connection_id": conn_id,
         "external_chat_id": raw_chat_id,
         "text": reply_text,

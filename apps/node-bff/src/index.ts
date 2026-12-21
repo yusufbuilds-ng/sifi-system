@@ -10,6 +10,7 @@ import { Queue } from "bullmq";
 import { startOutboundWorker } from "./outboundWorker.js";
 import { claimEventDedup, extractLinkCode, inboundQueue, startInboundWorker } from "./ingressQueue.js";
 import { connectSessionRouter } from "./connectSessionRoutes.js";
+import { chatRouter } from "./chatRoutes.js";
 import { resolveTelegramTenantId } from "./tenantResolver.js";
 import { workspaceRouter } from "./workspaceRoutes.js";
 import { authRouter } from "./authRoutes.js";
@@ -172,6 +173,7 @@ const port = Number(process.env.NODE_PORT || 4000);
 app.use(enterpriseAuthRouter);
   app.use(authRouter);
   app.use(connectSessionRouter);
+  app.use(chatRouter);
   app.use(workspaceRouter);
   const server = app.listen(port, () => {
   console.log(`node-bff listening on :${port}`);

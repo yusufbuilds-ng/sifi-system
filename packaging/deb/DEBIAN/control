@@ -1,0 +1,10 @@
+Package: sifi
+Version: 0.1.0
+Section: utils
+Priority: optional
+Architecture: all
+Depends: docker.io, docker-compose-plugin
+Maintainer: Sifi Systems <ops@sifi.example>
+Description: Sifi Enterprise self-host stack
+ Draft package scaffold providing pinned compose images, a systemd unit,
+ and a 0600 /etc/sifi/.env secret file seeded from /opt/sifi/.env.example.

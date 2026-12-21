@@ -3,7 +3,7 @@ import net from "node:net";
 import { Queue, Worker } from "bullmq";
 import { Pool } from "pg";
 
-export type Provider = "slack" | "discord" | "telegram";
+export type Provider = "slack" | "discord" | "telegram" | "web";
 
 export interface InboundEventJob {
   provider: Provider;

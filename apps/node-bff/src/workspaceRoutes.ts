@@ -1,9 +1,20 @@
 import crypto from "node:crypto";
-import { Router } from "express";
+import { Router, type Request, type Response } from "express";
 import { Pool } from "pg";
 import { requireTenantSession, signTenantSession, type TenantRequest } from "./tenantAuth.js";
 import { verifyDiscordSignature, verifySlackSignature } from "./webhookVerify.js";
 import { claimEventDedup, extractLinkCode, inboundQueue } from "./ingressQueue.js";
+
+function asyncRoute(handler: (req: TenantRequest, res: Response) => Promise<unknown>) {
+  return (req: Request, res: Response) => {
+    Promise.resolve(handler(req as TenantRequest, res)).catch((err) => {
+      console.error("[workspace] handler failed", err);
+      if (!res.headersSent) {
+        res.status(500).json({ ok: false, error: "internal_error" });
+      }
+    });
+  };
+}
 
 const PLAN_CAPS: Record<"starter" | "growth" | "scale", number> = {
   starter: 1,
@@ -30,7 +41,7 @@ function getPool(): Pool {
 export const workspaceRouter = Router();
 
 // Bootstrap a signed session token for a known tenant (replace with password/SSO login in prod)
-workspaceRouter.post("/api/auth/session", async (req, res) => {
+workspaceRouter.post("/api/auth/session", asyncRoute(async (req, res) => {
   const tenantId = String(req.body?.tenant_id || "").trim();
   const bootstrapKey = req.header("x-bootstrap-key") || "";
   const expectedKey = process.env.SESSION_BOOTSTRAP_KEY || "";
@@ -51,14 +62,14 @@ workspaceRouter.post("/api/auth/session", async (req, res) => {
     }
     return res.json({ ok: true, token: signTenantSession(tenantId), tenant_id: tenantId });
   } catch (err) {
-    await client.query("ROLLBACK");
+    await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
     client.release();
   }
-});
+}));
 
-workspaceRouter.get("/api/workspace", requireTenantSession, async (req: TenantRequest, res) => {
+workspaceRouter.get("/api/workspace", requireTenantSession, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const client = await getPool().connect();
   try {
@@ -82,14 +93,14 @@ workspaceRouter.get("/api/workspace", requireTenantSession, async (req: TenantRe
     }
     return res.json({ ok: true, tenant_id: tenantId, subscription: sub, connected, bindings: bindRes.rows });
   } catch (err) {
-    await client.query("ROLLBACK");
+    await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
     client.release();
   }
-});
+}));
 
-workspaceRouter.post("/api/bindings/code", requireTenantSession, async (req: TenantRequest, res) => {
+workspaceRouter.post("/api/bindings/code", requireTenantSession, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const channelType = String(req.body?.channel_type || "");
   if (!["telegram", "slack", "discord"].includes(channelType)) {
@@ -132,14 +143,14 @@ workspaceRouter.post("/api/bindings/code", requireTenantSession, async (req: Ten
     await client.query("COMMIT");
     return res.status(201).json({ ok: true, binding: ins.rows[0] });
   } catch (err) {
-    await client.query("ROLLBACK");
+    await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
     client.release();
   }
-});
+}));
 
-workspaceRouter.post("/api/bindings/revoke", requireTenantSession, async (req: TenantRequest, res) => {
+workspaceRouter.post("/api/bindings/revoke", requireTenantSession, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const channelType = String(req.body?.channel_type || "");
   const client = await getPool().connect();
@@ -153,14 +164,14 @@ workspaceRouter.post("/api/bindings/revoke", requireTenantSession, async (req: T
     await client.query("COMMIT");
     return res.json({ ok: true });
   } catch (err) {
-    await client.query("ROLLBACK");
+    await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
     client.release();
   }
-});
+}));
 
-workspaceRouter.post("/api/subscription/plan", requireTenantSession, async (req: TenantRequest, res) => {
+workspaceRouter.post("/api/subscription/plan", requireTenantSession, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const planCode = String(req.body?.plan_code || "") as "starter" | "growth" | "scale";
   if (!(planCode in PLAN_CAPS)) {
@@ -195,14 +206,14 @@ workspaceRouter.post("/api/subscription/plan", requireTenantSession, async (req:
     await client.query("COMMIT");
     return res.json({ ok: true, subscription: upd.rows[0] });
   } catch (err) {
-    await client.query("ROLLBACK");
+    await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
     client.release();
   }
-});
+}));
 
-workspaceRouter.post("/webhooks/slack", async (req, res) => {
+workspaceRouter.post("/webhooks/slack", asyncRoute(async (req, res) => {
   const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body || {}));
   const ok = verifySlackSignature(
     process.env.SLACK_SIGNING_SECRET,
@@ -216,9 +227,9 @@ workspaceRouter.post("/webhooks/slack", async (req, res) => {
     return res.json({ challenge: parsed.challenge });
   }
   return res.status(202).json({ ok: true, channel: "slack", queued: false });
-});
+}));
 
-workspaceRouter.post("/webhooks/discord", async (req, res) => {
+workspaceRouter.post("/webhooks/discord", asyncRoute(async (req, res) => {
   const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body || {}));
   const ok = verifyDiscordSignature(
     process.env.DISCORD_PUBLIC_KEY,
@@ -230,4 +241,4 @@ workspaceRouter.post("/webhooks/discord", async (req, res) => {
   const parsed = JSON.parse(rawBody.toString("utf8")) as { type?: number };
   if (parsed.type === 1) return res.json({ type: 1 });
   return res.status(202).json({ ok: true, channel: "discord", queued: false });
-});
+}));

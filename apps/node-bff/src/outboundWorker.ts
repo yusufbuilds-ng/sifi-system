@@ -156,6 +156,7 @@ export function startOutboundWorker(): Worker<OutboundJobData> {
       const chatId =
         typeof data.external_chat_id === "string" ? data.external_chat_id : "";
       const text = typeof data.text === "string" ? data.text.slice(0, 4096) : "";
+      const channelType = typeof data.channel_type === "string" ? data.channel_type : "telegram";
 
       if (
         !UUID_RE.test(tenantId) ||
@@ -164,6 +165,10 @@ export function startOutboundWorker(): Worker<OutboundJobData> {
         chatId === "unknown"
       ) {
         throw new Error(`Invalid outbound payload on job ${job.id}`);
+      }
+
+      if (channelType !== "telegram") {
+        return { delivered: false, mode: channelType, stored: true };
       }
 
       if (!deliveryEnabled) {

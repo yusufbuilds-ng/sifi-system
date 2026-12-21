@@ -44,7 +44,7 @@ export function App() {
   const [bootstrapKey, setBootstrapKey] = useState("");
   const [showBootstrap, setShowBootstrap] = useState(false);
 
-  const [tab, setTab] = useState<"overview" | "channels" | "billing">("overview");
+  const [tab, setTab] = useState<"overview" | "channels" | "chat" | "billing">("overview");
   const [plan, setPlan] = useState<PlanKey>("starter");
   const [maxChannels, setMaxChannels] = useState<number>(1);
   const [connected, setConnected] = useState<Record<ChannelKey, boolean>>({
@@ -58,6 +58,9 @@ export function App() {
   const [showManualFallback, setShowManualFallback] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [chatMessages, setChatMessages] = useState<Array<{ role: string; content: string; created_at?: string }>>([]);
+  const [chatText, setChatText] = useState("");
+  const [chatBusy, setChatBusy] = useState(false);
 
   const activeCount = useMemo(() => Object.values(connected).filter(Boolean).length, [connected]);
 
@@ -83,6 +86,49 @@ export function App() {
     });
     setVerified(true);
   }
+
+  async function loadChatMessages(authToken: string) {
+    const res = await fetch("/api/chat/messages", {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (Array.isArray(data.messages)) setChatMessages(data.messages);
+  }
+
+  async function sendChat(e: React.FormEvent) {
+    e.preventDefault();
+    if (!token || !verified || !chatText.trim()) return;
+    setChatBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ text: chatText.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setNotice(data.error === "web_chat_unavailable"
+          ? "Web chat is unavailable for this tenant."
+          : "Could not send message.");
+        return;
+      }
+      setChatText("");
+      await loadChatMessages(token);
+    } finally {
+      setChatBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!token || !verified) return;
+    void loadChatMessages(token);
+    const timer = window.setInterval(() => {
+      void loadChatMessages(token);
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [token, verified]);
 
   useEffect(() => {
     if (!token) {
@@ -490,7 +536,7 @@ export function App() {
           <div className="flex items-center gap-6">
             <span className="font-['Plus_Jakarta_Sans',sans-serif] text-lg font-bold">Sifi</span>
             <nav className="flex gap-1 text-sm">
-              {(["overview", "channels", "billing"] as const).map((t) => (
+              {(["overview", "channels", "chat", "billing"] as const).map((t) => (
                 <button
                   key={t}
                   onClick={() => setTab(t)}
@@ -637,6 +683,42 @@ export function App() {
                 </button>
               </div>
             ))}
+          </section>
+        )}
+
+        {tab === "chat" && (
+          <section className="rounded-xl border border-[#e2e8f0] bg-white p-5">
+            <h2 className="font-semibold">Web chat</h2>
+            <p className="mt-1 text-xs text-[#64748b]">
+              Messages are queued to the Sifi agent and stored in tenant-scoped history.
+            </p>
+            <div className="mt-4 max-h-72 space-y-2 overflow-y-auto rounded-lg border border-[#e2e8f0] bg-[#f8fafc] p-3">
+              {chatMessages.length === 0 && (
+                <p className="text-xs text-[#64748b]">No messages yet.</p>
+              )}
+              {chatMessages.map((m, i) => (
+                <div key={`${m.created_at || i}-${i}`} className="rounded-lg bg-white px-3 py-2 text-sm">
+                  <span className="mr-2 text-xs font-semibold uppercase text-[#64748b]">{m.role}</span>
+                  <span className="whitespace-pre-wrap">{m.content}</span>
+                </div>
+              ))}
+            </div>
+            <form onSubmit={(e) => void sendChat(e)} className="mt-3 flex gap-2">
+              <input
+                value={chatText}
+                onChange={(e) => setChatText(e.target.value)}
+                placeholder="Message Sifi"
+                maxLength={4000}
+                className="flex-1 rounded-lg border border-[#cbd5e1] px-3 py-2 text-sm"
+              />
+              <button
+                type="submit"
+                disabled={chatBusy || !chatText.trim()}
+                className="rounded-lg bg-[#0f172a] px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+              >
+                {chatBusy ? "Sending..." : "Send"}
+              </button>
+            </form>
           </section>
         )}
 
