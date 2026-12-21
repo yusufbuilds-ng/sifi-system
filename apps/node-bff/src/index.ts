@@ -18,10 +18,13 @@ import { resolveTelegramTenantId } from "./tenantResolver.js";
 import { workspaceRouter } from "./workspaceRoutes.js";
 import { authRouter } from "./authRoutes.js";
 import { enterpriseAuthRouter } from "./enterpriseAuth.js";
+import { identityRouter } from "./identityAuth.js";
+import { billingRouter, stripeWebhookRouter } from "./billingRoutes.js";
 
 const app = express();
 app.use("/webhooks/slack", express.raw({ type: "application/json" }));
 app.use("/webhooks/discord", express.raw({ type: "application/json" }));
+app.use("/webhooks/stripe", express.raw({ type: "application/json" }));
 app.use(express.json({ limit: "256kb" }));
 
 const connection = {
@@ -174,6 +177,9 @@ app.post("/webhooks/telegram", async (req, res) => {
 });
 
 const port = Number(process.env.NODE_PORT || 4000);
+app.use(stripeWebhookRouter);
+app.use(identityRouter);
+app.use(billingRouter);
 app.use(enterpriseAuthRouter);
   app.use(authRouter);
   app.use(connectSessionRouter);

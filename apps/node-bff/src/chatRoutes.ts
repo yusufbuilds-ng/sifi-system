@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { Pool } from "pg";
-import { requireTenantSession, type TenantRequest } from "./tenantAuth.js";
+import { type TenantRequest } from "./tenantAuth.js";
+import { requireIdentity } from "./identityAuth.js";
 import { inboundQueue } from "./ingressQueue.js";
 
 function asyncRoute(handler: (req: TenantRequest, res: Response) => Promise<unknown>) {
@@ -37,7 +38,7 @@ function webIdentity(tenantId: string): string {
 
 export const chatRouter = Router();
 
-chatRouter.post("/api/chat", requireTenantSession, asyncRoute(async (req: TenantRequest, res) => {
+chatRouter.post("/api/chat", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const text = String(req.body?.text || "").trim().slice(0, 4000);
   if (!text) {
@@ -98,7 +99,7 @@ chatRouter.post("/api/chat", requireTenantSession, asyncRoute(async (req: Tenant
   return res.status(202).json({ ok: true, job_id: `web-${jobId}`, message_id: jobId });
 }));
 
-chatRouter.get("/api/chat/messages", requireTenantSession, asyncRoute(async (req: TenantRequest, res) => {
+chatRouter.get("/api/chat/messages", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const client = await getPool().connect();
   try {

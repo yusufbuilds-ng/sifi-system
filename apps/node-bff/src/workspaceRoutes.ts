@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { Pool } from "pg";
-import { requireTenantSession, signTenantSession, type TenantRequest } from "./tenantAuth.js";
+import { signTenantSession, type TenantRequest } from "./tenantAuth.js";
+import { requireIdentity } from "./identityAuth.js";
+import { bootstrapEnabled } from "./authMode.js";
 import { verifyDiscordSignature } from "./webhookVerify.js";
 import { claimEventDedup, extractLinkCode, inboundQueue } from "./ingressQueue.js";
 import { channelAllowedForPlan, isPlanCode, planChannelLimit } from "./planPolicy.js";
@@ -37,6 +39,9 @@ export const workspaceRouter = Router();
 
 // Bootstrap a signed session token for a known tenant (replace with password/SSO login in prod)
 workspaceRouter.post("/api/auth/session", asyncRoute(async (req, res) => {
+  if (!bootstrapEnabled()) {
+    return res.status(403).json({ ok: false, error: "bootstrap_disabled" });
+  }
   const tenantId = String(req.body?.tenant_id || "").trim();
   const bootstrapKey = req.header("x-bootstrap-key") || "";
   const expectedKey = process.env.SESSION_BOOTSTRAP_KEY || "";
@@ -64,7 +69,7 @@ workspaceRouter.post("/api/auth/session", asyncRoute(async (req, res) => {
   }
 }));
 
-workspaceRouter.get("/api/workspace", requireTenantSession, asyncRoute(async (req: TenantRequest, res) => {
+workspaceRouter.get("/api/workspace", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const client = await getPool().connect();
   try {
@@ -95,7 +100,7 @@ workspaceRouter.get("/api/workspace", requireTenantSession, asyncRoute(async (re
   }
 }));
 
-workspaceRouter.post("/api/bindings/code", requireTenantSession, asyncRoute(async (req: TenantRequest, res) => {
+workspaceRouter.post("/api/bindings/code", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const channelType = String(req.body?.channel_type || "");
   if (!["telegram", "slack", "discord"].includes(channelType)) {
@@ -149,7 +154,7 @@ workspaceRouter.post("/api/bindings/code", requireTenantSession, asyncRoute(asyn
   }
 }));
 
-workspaceRouter.post("/api/bindings/revoke", requireTenantSession, asyncRoute(async (req: TenantRequest, res) => {
+workspaceRouter.post("/api/bindings/revoke", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const channelType = String(req.body?.channel_type || "");
   const client = await getPool().connect();
@@ -170,7 +175,7 @@ workspaceRouter.post("/api/bindings/revoke", requireTenantSession, asyncRoute(as
   }
 }));
 
-workspaceRouter.post("/api/subscription/plan", requireTenantSession, asyncRoute(async (req: TenantRequest, res) => {
+workspaceRouter.post("/api/subscription/plan", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const planCode = String(req.body?.plan_code || "") as "starter" | "growth" | "scale";
   if (!isPlanCode(planCode)) {

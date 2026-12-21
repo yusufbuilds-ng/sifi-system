@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from "express";
 import { Pool } from "pg";
-import { requireTenantSession, type TenantRequest } from "./tenantAuth.js";
+import { type TenantRequest } from "./tenantAuth.js";
 import { verifySlackSignature } from "./webhookVerify.js";
 import { claimEventDedup, extractLinkCode, inboundQueue } from "./ingressQueue.js";
 import { channelAllowedForPlan } from "./planPolicy.js";

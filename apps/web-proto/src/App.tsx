@@ -4,10 +4,38 @@ type ChannelKey = "telegram" | "slack" | "discord";
 type PlanKey = "starter" | "growth" | "scale";
 type AuthView = "signin" | "register" | "sso_verify";
 
+type IdentityView = {
+  tenant_id: string;
+  identity: { provider: string; role: string; email: string } | null;
+};
+
+type BillingView = {
+  plan_code: PlanKey;
+  status: string;
+  max_channels: number;
+  customer_ready: boolean;
+  subscription_id: string | null;
+  current_period_end: string | null;
+  cancel_at_period_end: boolean;
+  provider: string;
+};
+
+type ConnectorView = {
+  plan_code: string;
+  scopes: string[];
+  commands: Array<{ command: string; scope: string }>;
+};
+
 const PLANS: Record<PlanKey, { name: string; price: string; maxChannels: number; summary: string }> = {
   starter: { name: "Starter", price: "$29/mo", maxChannels: 1, summary: "1 production channel" },
   growth: { name: "Growth", price: "$99/mo", maxChannels: 3, summary: "Up to 3 production channels" },
   scale: { name: "Scale", price: "$299/mo", maxChannels: 5, summary: "Up to 5 production channels" },
+};
+
+const CHANNEL_FLOOR: Record<ChannelKey, PlanKey> = {
+  telegram: "starter",
+  slack: "growth",
+  discord: "growth",
 };
 
 const TOKEN_KEY = "sifi_session_token";
@@ -32,6 +60,10 @@ type ConnectSession = {
 export function App() {
   const [token, setToken] = useState<string>(() => sessionStorage.getItem(TOKEN_KEY) || "");
   const [verified, setVerified] = useState<boolean>(false);
+  const [authMode, setAuthMode] = useState<string>("dev");
+  const [identity, setIdentity] = useState<IdentityView | null>(null);
+  const [billing, setBilling] = useState<BillingView | null>(null);
+  const [connector, setConnector] = useState<ConnectorView | null>(null);
 
   const [view, setView] = useState<AuthView>("signin");
   const [workEmail, setWorkEmail] = useState("");
@@ -64,6 +96,29 @@ export function App() {
 
   const activeCount = useMemo(() => Object.values(connected).filter(Boolean).length, [connected]);
 
+  async function loadPhase2(authToken: string) {
+    const headers = { Authorization: `Bearer ${authToken}` };
+    const [meResult, billingResult, connectorResult] = await Promise.allSettled([
+      fetch("/api/auth/me", { headers }),
+      fetch("/api/billing/status", { headers }),
+      fetch("/api/connectors/policy", { headers }),
+    ]);
+    if (meResult.status === "fulfilled" && meResult.value.ok) {
+      const data = await meResult.value.json();
+      setIdentity(data);
+    }
+    if (billingResult.status === "fulfilled" && billingResult.value.ok) {
+      const data = await billingResult.value.json();
+      setBilling(data);
+      if (data.plan_code in PLANS) setPlan(data.plan_code);
+      if (typeof data.max_channels === "number") setMaxChannels(data.max_channels);
+    }
+    if (connectorResult.status === "fulfilled" && connectorResult.value.ok) {
+      const data = await connectorResult.value.json();
+      setConnector(data);
+    }
+  }
+
   async function loadWorkspace(authToken: string) {
     const res = await fetch("/api/workspace", {
       headers: { Authorization: `Bearer ${authToken}` },
@@ -85,6 +140,7 @@ export function App() {
       discord: Boolean(data.connected?.discord),
     });
     setVerified(true);
+    await loadPhase2(authToken);
   }
 
   async function loadChatMessages(authToken: string) {
@@ -133,10 +189,22 @@ export function App() {
   useEffect(() => {
     if (!token) {
       setVerified(false);
+      setIdentity(null);
+      setBilling(null);
+      setConnector(null);
       return;
     }
     void loadWorkspace(token);
   }, [token]);
+
+  useEffect(() => {
+    void fetch("/api/auth/config")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.mode) setAuthMode(String(data.mode));
+      })
+      .catch(() => undefined);
+  }, []);
 
   async function discoverDomain() {
     setNotice(null);
@@ -361,6 +429,51 @@ export function App() {
     await loadWorkspace(token);
   }
 
+  async function startCheckout(next: PlanKey) {
+    if (!token || !verified) return;
+    setNotice(null);
+    setBusy(true);
+    try {
+      const res = await fetch("/api/billing/checkout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ plan_code: next }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.url) {
+        setNotice(data.error === "billing_not_configured"
+          ? "Billing is not configured for this deployment."
+          : "Could not start checkout.");
+        return;
+      }
+      window.location.assign(data.url);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openBillingPortal() {
+    if (!token || !verified) return;
+    setNotice(null);
+    setBusy(true);
+    try {
+      const res = await fetch("/api/billing/portal", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.url) {
+        setNotice(data.error === "billing_not_ready"
+          ? "No billing account exists for this workspace yet."
+          : "Could not open billing portal.");
+        return;
+      }
+      window.location.assign(data.url);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (!token || !verified) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#f8fafc] px-4 py-10 font-['Inter',sans-serif] text-[#0f172a]">
@@ -397,6 +510,12 @@ export function App() {
           {notice && (
             <div className="mt-4 rounded-lg border border-[#e2e8f0] bg-[#f8fafc] px-3.5 py-2.5 text-xs text-[#334155]">
               {notice}
+            </div>
+          )}
+
+          {authMode !== "dev" && (
+            <div className="mt-4 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] px-3.5 py-2.5 text-xs text-[#475569]">
+              External identity verification is active. Sign in through your organization identity provider and continue with the issued BFF session.
             </div>
           )}
 
@@ -654,18 +773,27 @@ export function App() {
         )}
 
         {tab === "overview" && (
-          <section className="grid gap-4 sm:grid-cols-3">
+          <section className="grid gap-4 sm:grid-cols-4">
             <div className="rounded-xl border border-[#e2e8f0] bg-white p-5">
               <p className="text-xs uppercase text-[#64748b]">Plan</p>
               <p className="mt-2 text-2xl font-bold">{PLANS[plan].name}</p>
+              <p className="mt-1 text-xs text-[#64748b]">{billing?.status || "Status unavailable"}</p>
             </div>
             <div className="rounded-xl border border-[#e2e8f0] bg-white p-5">
               <p className="text-xs uppercase text-[#64748b]">Channels</p>
               <p className="mt-2 text-2xl font-bold">{activeCount} / {maxChannels}</p>
             </div>
             <div className="rounded-xl border border-[#e2e8f0] bg-white p-5">
-              <p className="text-xs uppercase text-[#64748b]">Ingress</p>
-              <p className="mt-2 text-2xl font-bold">Healthy</p>
+              <p className="text-xs uppercase text-[#64748b]">Connectors</p>
+              <p className="mt-2 text-2xl font-bold">{connector ? connector.scopes.length : "--"}</p>
+              <p className="mt-1 text-xs text-[#64748b]">
+                {connector ? `${connector.plan_code} plan scopes` : "Readiness unavailable"}
+              </p>
+            </div>
+            <div className="rounded-xl border border-[#e2e8f0] bg-white p-5">
+              <p className="text-xs uppercase text-[#64748b]">Identity</p>
+              <p className="mt-2 text-lg font-semibold capitalize">{identity?.identity?.provider || authMode}</p>
+              <p className="mt-1 text-xs text-[#64748b]">{identity?.identity?.role || "Role unavailable"}</p>
             </div>
           </section>
         )}
@@ -675,6 +803,9 @@ export function App() {
             {(["telegram", "slack", "discord"] as ChannelKey[]).map((key) => (
               <div key={key} className="rounded-xl border border-[#e2e8f0] bg-white p-5">
                 <h2 className="font-semibold capitalize">{key}</h2>
+                <p className="mt-1 text-xs text-[#64748b]">
+                  {PLANS[CHANNEL_FLOOR[key]].name}+ required · {connector?.commands.length ?? "--"} connector actions
+                </p>
                 <button
                   onClick={() => void toggleChannel(key)}
                   className="mt-4 w-full rounded-lg bg-[#0f172a] px-4 py-2 text-sm font-medium text-white"
@@ -723,20 +854,49 @@ export function App() {
         )}
 
         {tab === "billing" && (
-          <section className="grid gap-4 md:grid-cols-3">
-            {(Object.keys(PLANS) as PlanKey[]).map((k) => (
-              <div key={k} className="rounded-xl border border-[#e2e8f0] bg-white p-5">
-                <h2 className="font-semibold">{PLANS[k].name}</h2>
-                <p className="mt-1 text-2xl font-bold">{PLANS[k].price}</p>
-                <p className="mt-1 text-sm text-[#475569]">{PLANS[k].summary}</p>
+          <section className="space-y-4">
+            <div className="rounded-xl border border-[#e2e8f0] bg-white p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <p className="text-xs uppercase text-[#64748b]">Subscription</p>
+                  <p className="mt-1 text-lg font-semibold">
+                    {PLANS[plan].name} · {billing?.status || "unknown"}
+                  </p>
+                  <p className="mt-1 text-xs text-[#475569]">
+                    {billing?.customer_ready
+                      ? "Billing account ready."
+                      : "No billing account has been created for this workspace."}
+                  </p>
+                </div>
                 <button
-                  onClick={() => void selectPlan(k)}
-                  className="mt-4 w-full rounded-lg bg-[#0f172a] px-4 py-2 text-sm font-medium text-white"
+                  onClick={() => void openBillingPortal()}
+                  disabled={busy || !billing?.customer_ready}
+                  className="rounded-lg border border-[#cbd5e1] px-4 py-2 text-sm font-medium text-[#0f172a] disabled:opacity-50"
                 >
-                  {plan === k ? "Current Plan" : "Select Plan"}
+                  Manage Billing
                 </button>
               </div>
-            ))}
+            </div>
+            <div className="grid gap-4 md:grid-cols-3">
+              {(Object.keys(PLANS) as PlanKey[]).map((k) => (
+                <div key={k} className="rounded-xl border border-[#e2e8f0] bg-white p-5">
+                  <h2 className="font-semibold">{PLANS[k].name}</h2>
+                  <p className="mt-1 text-2xl font-bold">{PLANS[k].price}</p>
+                  <p className="mt-1 text-sm text-[#475569]">{PLANS[k].summary}</p>
+                  <button
+                    onClick={() => void (authMode === "dev" ? selectPlan(k) : startCheckout(k))}
+                    disabled={busy || plan === k}
+                    className="mt-4 w-full rounded-lg bg-[#0f172a] px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+                  >
+                    {plan === k
+                      ? "Current Plan"
+                      : authMode === "dev"
+                        ? "Dev Plan Override"
+                        : "Checkout"}
+                  </button>
+                </div>
+              ))}
+            </div>
           </section>
         )}
       </main>

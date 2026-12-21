@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { Pool, type PoolClient } from "pg";
-import { requireTenantSession, type TenantRequest } from "./tenantAuth.js";
+import { type TenantRequest } from "./tenantAuth.js";
+import { requireIdentity } from "./identityAuth.js";
 import {
   CONNECTOR_COMMANDS,
   CONNECTOR_LIMITS,
@@ -126,7 +127,7 @@ async function audit(
 
 export const connectorRouter = Router();
 
-connectorRouter.get("/api/connectors/policy", requireTenantSession, asyncRoute(async (req, res) => {
+connectorRouter.get("/api/connectors/policy", requireIdentity, asyncRoute(async (req, res) => {
   const tenantId = req.tenantId!;
   const sub = await loadSubscription(tenantId);
   if (!activeSubscription(sub)) {
@@ -139,7 +140,7 @@ connectorRouter.get("/api/connectors/policy", requireTenantSession, asyncRoute(a
   return res.json({ ok: true, plan_code: sub.plan_code, scopes, commands });
 }));
 
-connectorRouter.post("/api/connectors/lease", requireTenantSession, asyncRoute(async (req, res) => {
+connectorRouter.post("/api/connectors/lease", requireIdentity, asyncRoute(async (req, res) => {
   const tenantId = req.tenantId!;
   const sub = await loadSubscription(tenantId);
   if (!activeSubscription(sub)) {
@@ -190,7 +191,7 @@ connectorRouter.post("/api/connectors/lease", requireTenantSession, asyncRoute(a
   });
 }));
 
-connectorRouter.post("/api/connectors/commands", requireTenantSession, asyncRoute(async (req, res) => {
+connectorRouter.post("/api/connectors/commands", requireIdentity, asyncRoute(async (req, res) => {
   const tenantId = req.tenantId!;
   const leaseId = String(req.body?.lease_id || "");
   const leaseToken = String(req.body?.lease_token || "");
@@ -332,7 +333,7 @@ connectorRouter.post("/api/connectors/results", tokenRoute(async (req, res) => {
   return res.status(202).json({ ok: true, job_id: jobId, queue: "sifi-command-results" });
 }));
 
-connectorRouter.get("/api/connectors/results/:jobId", requireTenantSession, asyncRoute(async (req, res) => {
+connectorRouter.get("/api/connectors/results/:jobId", requireIdentity, asyncRoute(async (req, res) => {
   const jobId = String(req.params.jobId || "");
   const result = await getStoredResult(jobId, req.tenantId!);
   if (!result) {

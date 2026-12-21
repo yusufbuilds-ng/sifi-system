@@ -204,7 +204,7 @@ enterpriseAuthRouter.post("/api/auth/sso/exchange", async (req, res) => {
     await client.query("COMMIT");
 
     const tenantId = user.rows[0].tenant_id;
-    return res.json({ ok: true, token: signTenantSession(tenantId), tenant_id: tenantId });
+    return res.json({ ok: true, token: signTenantSession(tenantId, 86400, "sso"), tenant_id: tenantId });
   } catch {
     await client.query("ROLLBACK").catch(() => {});
     return res.status(401).json({ ok: false, error: "authentication_failed" });

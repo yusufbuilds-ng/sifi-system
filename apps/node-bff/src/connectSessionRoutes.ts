@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { Router } from "express";
-import { requireTenantSession, type TenantRequest } from "./tenantAuth.js";
+import { type TenantRequest } from "./tenantAuth.js";
+import { requireIdentity } from "./identityAuth.js";
 import { channelAllowedForPlan, planChannelLimit } from "./planPolicy.js";
 import pg from "pg";
 const pgPool = new pg.Pool({
@@ -13,7 +14,7 @@ const pgPool = new pg.Pool({
 
 export const connectSessionRouter = Router();
 
-connectSessionRouter.post("/api/connect-sessions", requireTenantSession, async (req: TenantRequest, res) => {
+connectSessionRouter.post("/api/connect-sessions", requireIdentity, async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const userId = tenantId;
   const channelType = String(req.body?.channel_type || "");
@@ -91,7 +92,7 @@ connectSessionRouter.post("/api/connect-sessions", requireTenantSession, async (
   }
 });
 
-connectSessionRouter.get("/api/connect-sessions/:id", requireTenantSession, async (req: TenantRequest, res) => {
+connectSessionRouter.get("/api/connect-sessions/:id", requireIdentity, async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const sessionId = String(req.params.id || "");
   const client = await pgPool.connect();
@@ -112,7 +113,7 @@ connectSessionRouter.get("/api/connect-sessions/:id", requireTenantSession, asyn
   }
 });
 
-connectSessionRouter.post("/api/connect-sessions/:id/select", requireTenantSession, async (req: TenantRequest, res) => {
+connectSessionRouter.post("/api/connect-sessions/:id/select", requireIdentity, async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const sessionId = String(req.params.id || "");
   const externalChatId = String(req.body?.external_chat_id || "").trim();
@@ -212,7 +213,7 @@ connectSessionRouter.post("/api/connect-sessions/:id/select", requireTenantSessi
   }
 });
 
-connectSessionRouter.post("/api/connect-sessions/:id/discover", requireTenantSession, async (req: TenantRequest, res) => {
+connectSessionRouter.post("/api/connect-sessions/:id/discover", requireIdentity, async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const sessionId = String(req.params.id || "");
   const manualChatId = String(req.body?.chat_id || "").trim();
