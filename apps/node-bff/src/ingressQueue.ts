@@ -76,7 +76,10 @@ function getPool(): Pool {
   return pool;
 }
 
-export function startInboundWorker(): Worker<InboundEventJob> {
+export function startInboundWorker(): Worker<InboundEventJob> | null {
+  if (process.env.ENABLE_NODE_INBOUND_WORKER !== "true") {
+    return null;
+  }
   return new Worker<InboundEventJob>(
     "sifi-inbound",
     async (job) => {

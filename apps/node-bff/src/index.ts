@@ -182,7 +182,7 @@ async function shutdown(signal: string) {
     server.close();
     await Promise.allSettled([
       outboundWorker.close(),
-      inboundWorker.close(),
+      inboundWorker?.close() ?? Promise.resolve(),
       inboundQueue.close(),
     ]);
     process.exit(0);

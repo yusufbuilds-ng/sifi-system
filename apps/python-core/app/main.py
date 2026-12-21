@@ -152,49 +152,48 @@ def persist_assistant_turn(data: dict, reply_text: str) -> None:
 
 def generate_reply(data: dict, history: list[dict]) -> str:
     text = str(data.get("text", "")).strip()
-    base_url = os.getenv("LLM_BASE_URL", "").rstrip("/")
-    api_key = os.getenv("LLM_API_KEY", "")
-    model = os.getenv("LLM_MODEL", "")
+    base_url = (os.getenv("LLM_BASE_URL") or "http://172.20.0.1:11434/v1").rstrip("/")
+    api_key = os.getenv("LLM_API_KEY", "").strip()
+    model = (os.getenv("LLM_MODEL") or "qwen:latest").strip()
 
-    if base_url and model:
-        try:
-            import urllib.request
+    import urllib.request
 
-            messages = [
-                {
-                    "role": "system",
-                    "content": "You are Sifi, a concise, security-aware multi-tenant assistant.",
-                }
-            ]
-            for item in history[-6:]:
-                if item.get("role") in ("user", "assistant"):
-                    messages.append({"role": item["role"], "content": str(item["content"])[:1500]})
+    messages = [
+        {
+            "role": "system",
+            "content": "You are Sifi, a concise, security-aware multi-tenant assistant.",
+        }
+    ]
+    for item in history[-6:]:
+        if item.get("role") in ("user", "assistant"):
+            messages.append({"role": item["role"], "content": str(item["content"])[:1500]})
+    if text:
+        messages.append({"role": "user", "content": text[:1500]})
 
-            req = urllib.request.Request(
-                f"{base_url}/chat/completions",
-                data=json.dumps({
-                        "model": model,
-                        "messages": messages,
-                        "max_tokens": int(os.getenv("LLM_MAX_TOKENS", "300")),
-                    }).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
-                },
-                method="POST",
-            )
-            llm_timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "60"))
-            with urllib.request.urlopen(req, timeout=llm_timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-                content = payload["choices"][0]["message"]["content"].strip()
-                if content:
-                    return content[:4000]
-        except Exception as exc:
-            logger.warning("LLM fallback engaged: %s", exc)
+    req = urllib.request.Request(
+        f"{base_url}/chat/completions",
+        data=json.dumps(
+            {
+                "model": model,
+                "messages": messages,
+                "max_tokens": int(os.getenv("LLM_MAX_TOKENS", "300")),
+            }
+        ).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
+        },
+        method="POST",
+    )
+    llm_timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "120"))
+    with urllib.request.urlopen(req, timeout=llm_timeout) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
 
-    turns_seen = len(history)
-    return f"[sifi-core ready | ctx={turns_seen}] Received: {text[:400]}"
-
+    choices = payload.get("choices") or []
+    content = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+    if not content:
+        raise RuntimeError(f"Empty LLM response from {base_url} for model={model}")
+    return content[:4000]
 
 
 LINK_CODE_RE = re.compile(r"\b(SIFI-[A-Z]{2}-\d{6})\b", re.IGNORECASE)
@@ -302,6 +301,9 @@ async def handle_inbound(job, token):
         )
         return {"status": "skipped_outbound"}
 
+    if "[sifi-core ready" in reply_text:
+        raise RuntimeError(f"Refusing to enqueue legacy stub reply for job_id={job_id}")
+    logger.info("llm_reply_meta job_id=%s chars=%d", job_id, len(reply_text))
     out_job_id = f"out-{job_id.removeprefix('tg-')}" if job_id else None
     out_payload = {
         "job_id": job_id,

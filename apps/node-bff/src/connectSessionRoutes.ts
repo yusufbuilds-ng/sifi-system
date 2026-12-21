@@ -240,6 +240,10 @@ connectSessionRouter.post("/api/connect-sessions/:id/discover", requireTenantSes
     }
 
     const candidates = new Map<string, { chat_id: string; title: string; chat_type: string; actor_id: string }>();
+    type TelegramAdminChat = { chat_id: string; title: string; chat_type: string; actor_id: string };
+    function getRecentTelegramAdminChats(): TelegramAdminChat[] {
+      return [];
+    }
     for (const c of getRecentTelegramAdminChats()) {
       candidates.set(c.chat_id, { chat_id: c.chat_id, title: c.title, chat_type: c.chat_type, actor_id: c.actor_id });
     }

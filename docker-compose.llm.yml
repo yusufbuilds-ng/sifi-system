@@ -1,0 +1,9 @@
+services:
+  python-core:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      LLM_BASE_URL: "http://172.20.0.1:11434/v1"
+      LLM_MODEL: "qwen:latest"
+      LLM_MAX_TOKENS: "300"
+      LLM_TIMEOUT_SECONDS: "120"

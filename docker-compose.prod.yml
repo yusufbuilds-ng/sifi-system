@@ -1,0 +1,24 @@
+services:
+  node-bff:
+    build:
+      context: ./apps/node-bff
+      dockerfile: Dockerfile.prod
+    restart: unless-stopped
+    environment:
+      NODE_OPTIONS: "--dns-result-order=ipv4first"
+      NODE_ENV: production
+      POSTGRES_DB: ${POSTGRES_DB:-sifi_db}
+      CHANNEL_CREDENTIALS_KEY: ${CHANNEL_CREDENTIALS_KEY}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+  python-core:
+    restart: unless-stopped
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+  postgres:
+    restart: unless-stopped
+  redis:
+    restart: unless-stopped
