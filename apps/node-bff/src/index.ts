@@ -11,6 +11,8 @@ import { startOutboundWorker } from "./outboundWorker.js";
 import { claimEventDedup, extractLinkCode, inboundQueue, startInboundWorker } from "./ingressQueue.js";
 import { connectSessionRouter } from "./connectSessionRoutes.js";
 import { chatRouter } from "./chatRoutes.js";
+import { connectorRouter } from "./connectorRoutes.js";
+import { connectorCommandQueue, connectorResultQueue, startConnectorWorker } from "./connectorQueue.js";
 import { resolveTelegramTenantId } from "./tenantResolver.js";
 import { workspaceRouter } from "./workspaceRoutes.js";
 import { authRouter } from "./authRoutes.js";
@@ -28,6 +30,7 @@ const connection = {
 
 const inboundWorker = startInboundWorker();
 const outboundWorker = startOutboundWorker();
+const connectorWorker = startConnectorWorker();
 const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET ?? "";
 
 function verifyTelegramSecret(headerVal: string | undefined): boolean {
@@ -174,6 +177,7 @@ app.use(enterpriseAuthRouter);
   app.use(authRouter);
   app.use(connectSessionRouter);
   app.use(chatRouter);
+  app.use(connectorRouter);
   app.use(workspaceRouter);
   const server = app.listen(port, () => {
   console.log(`node-bff listening on :${port}`);
@@ -185,7 +189,10 @@ async function shutdown(signal: string) {
     await Promise.allSettled([
       outboundWorker.close(),
       inboundWorker?.close() ?? Promise.resolve(),
+      connectorWorker?.close() ?? Promise.resolve(),
       inboundQueue.close(),
+      connectorCommandQueue.close(),
+      connectorResultQueue.close(),
     ]);
     process.exit(0);
   }
