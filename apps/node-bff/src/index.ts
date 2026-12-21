@@ -12,6 +12,7 @@ import { claimEventDedup, extractLinkCode, inboundQueue, startInboundWorker } fr
 import { connectSessionRouter } from "./connectSessionRoutes.js";
 import { chatRouter } from "./chatRoutes.js";
 import { connectorRouter } from "./connectorRoutes.js";
+import { slackRouter } from "./slackRoutes.js";
 import { connectorCommandQueue, connectorResultQueue, startConnectorWorker } from "./connectorQueue.js";
 import { resolveTelegramTenantId } from "./tenantResolver.js";
 import { workspaceRouter } from "./workspaceRoutes.js";
@@ -176,6 +177,7 @@ const port = Number(process.env.NODE_PORT || 4000);
 app.use(enterpriseAuthRouter);
   app.use(authRouter);
   app.use(connectSessionRouter);
+  app.use(slackRouter);
   app.use(chatRouter);
   app.use(connectorRouter);
   app.use(workspaceRouter);

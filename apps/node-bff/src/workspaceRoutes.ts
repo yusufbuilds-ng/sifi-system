@@ -2,8 +2,9 @@ import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { Pool } from "pg";
 import { requireTenantSession, signTenantSession, type TenantRequest } from "./tenantAuth.js";
-import { verifyDiscordSignature, verifySlackSignature } from "./webhookVerify.js";
+import { verifyDiscordSignature } from "./webhookVerify.js";
 import { claimEventDedup, extractLinkCode, inboundQueue } from "./ingressQueue.js";
+import { channelAllowedForPlan, isPlanCode, planChannelLimit } from "./planPolicy.js";
 
 function asyncRoute(handler: (req: TenantRequest, res: Response) => Promise<unknown>) {
   return (req: Request, res: Response) => {
@@ -15,12 +16,6 @@ function asyncRoute(handler: (req: TenantRequest, res: Response) => Promise<unkn
     });
   };
 }
-
-const PLAN_CAPS: Record<"starter" | "growth" | "scale", number> = {
-  starter: 1,
-  growth: 3,
-  scale: 5,
-};
 
 let pool: Pool | null = null;
 function getPool(): Pool {
@@ -110,14 +105,18 @@ workspaceRouter.post("/api/bindings/code", requireTenantSession, asyncRoute(asyn
   try {
     await client.query("BEGIN");
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
-    const subRes = await client.query<{ status: string; max_channels: number }>(
-      "SELECT status, max_channels FROM public.tenant_subscriptions WHERE tenant_id = $1::uuid FOR UPDATE",
+    const subRes = await client.query<{ status: string; plan_code: string; max_channels: number }>(
+      "SELECT status, plan_code, max_channels FROM public.tenant_subscriptions WHERE tenant_id = $1::uuid FOR UPDATE",
       [tenantId]
     );
     const sub = subRes.rows[0];
     if (!sub || !["trialing", "active"].includes(sub.status)) {
       await client.query("ROLLBACK");
       return res.status(402).json({ ok: false, error: "subscription_inactive" });
+    }
+    if (!channelAllowedForPlan(sub.plan_code, channelType)) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ ok: false, error: "channel_not_entitled" });
     }
     const activeRes = await client.query<{ cnt: string }>(
       "SELECT count(*)::text AS cnt FROM public.channel_bindings WHERE tenant_id = $1::uuid AND status = 'active'",
@@ -174,10 +173,10 @@ workspaceRouter.post("/api/bindings/revoke", requireTenantSession, asyncRoute(as
 workspaceRouter.post("/api/subscription/plan", requireTenantSession, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const planCode = String(req.body?.plan_code || "") as "starter" | "growth" | "scale";
-  if (!(planCode in PLAN_CAPS)) {
+  if (!isPlanCode(planCode)) {
     return res.status(400).json({ ok: false, error: "invalid_plan_code" });
   }
-  const maxChannels = PLAN_CAPS[planCode];
+  const maxChannels = planChannelLimit(planCode);
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
@@ -211,22 +210,6 @@ workspaceRouter.post("/api/subscription/plan", requireTenantSession, asyncRoute(
   } finally {
     client.release();
   }
-}));
-
-workspaceRouter.post("/webhooks/slack", asyncRoute(async (req, res) => {
-  const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body || {}));
-  const ok = verifySlackSignature(
-    process.env.SLACK_SIGNING_SECRET,
-    req.header("x-slack-request-timestamp"),
-    rawBody,
-    req.header("x-slack-signature")
-  );
-  if (!ok) return res.status(401).json({ ok: false, error: "invalid_slack_signature" });
-  const parsed = JSON.parse(rawBody.toString("utf8")) as { type?: string; challenge?: string };
-  if (parsed.type === "url_verification" && parsed.challenge) {
-    return res.json({ challenge: parsed.challenge });
-  }
-  return res.status(202).json({ ok: true, channel: "slack", queued: false });
 }));
 
 workspaceRouter.post("/webhooks/discord", asyncRoute(async (req, res) => {

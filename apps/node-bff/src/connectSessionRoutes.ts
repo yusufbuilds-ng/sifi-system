@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { Router } from "express";
 import { requireTenantSession, type TenantRequest } from "./tenantAuth.js";
+import { channelAllowedForPlan, planChannelLimit } from "./planPolicy.js";
 import pg from "pg";
 const pgPool = new pg.Pool({
   host: process.env.PG_HOST || "postgres",
@@ -9,12 +10,6 @@ const pgPool = new pg.Pool({
   user: process.env.POSTGRES_USER,
   password: process.env.POSTGRES_PASSWORD,
 });
-
-const PLAN_CAPS: Record<"starter" | "growth" | "scale", number> = {
-  starter: 1,
-  growth: 3,
-  scale: 10,
-};
 
 export const connectSessionRouter = Router();
 
@@ -44,8 +39,12 @@ connectSessionRouter.post("/api/connect-sessions", requireTenantSession, async (
       await client.query("ROLLBACK");
       return res.status(402).json({ ok: false, error: "subscription_inactive" });
     }
+    if (!channelAllowedForPlan(sub.plan_code, channelType)) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ ok: false, error: "channel_not_entitled" });
+    }
 
-    const cap = PLAN_CAPS[(sub.plan_code as keyof typeof PLAN_CAPS)] ?? sub.max_channels;
+    const cap = planChannelLimit(sub.plan_code);
     const activeRes = await client.query<{ cnt: string }>(
       "SELECT count(*)::text AS cnt FROM public.channel_bindings WHERE tenant_id = $1::uuid AND status = 'active'",
       [tenantId]

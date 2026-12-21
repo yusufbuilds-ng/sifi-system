@@ -68,10 +68,11 @@ function decryptBotToken(ciphertext: string): string {
     .trim();
 }
 
-async function fetchActiveTelegramConnection(
+async function fetchActiveChannelConnection(
   pool: Pool,
   tenantId: string,
-  connectionId: string
+  connectionId: string,
+  channelType: string
 ): Promise<ChannelRow> {
   const client = await pool.connect();
   try {
@@ -82,15 +83,16 @@ async function fetchActiveTelegramConnection(
     ]);
     const res = await client.query<ChannelRow>(
       `SELECT id, tenant_id, channel_type, encrypted_credentials, is_active
-       FROM channel_connections
-       WHERE id = $1 AND tenant_id = $2 AND channel_type = 'telegram'
-       LIMIT 1`,
-      [connectionId, tenantId]
+        FROM channel_connections
+        WHERE id = $1 AND tenant_id = $2 AND channel_type = $3
+        LIMIT 1`,
+      [connectionId, tenantId, channelType]
+
     );
     await client.query("COMMIT");
     const row = res.rows[0];
     if (!row || !row.is_active) {
-      throw new Error("Active Telegram channel_connection not found for tenant");
+      throw new Error(`Active ${channelType} channel_connection not found for tenant`);
     }
     return row;
   } catch (err) {
@@ -138,10 +140,49 @@ async function sendTelegramMessage(
   }
 }
 
+async function sendSlackMessage(
+  token: string,
+  channelId: string,
+  text: string
+): Promise<void> {
+  const endpoint = new URL("https://slack.com/api/chat.postMessage");
+  if (endpoint.hostname !== "slack.com" || endpoint.protocol !== "https:") {
+    throw new Error("Blocked non-Slack egress target");
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const resp = await fetch(endpoint.toString(), {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json; charset=utf-8",
+      },
+      body: JSON.stringify({
+        channel: channelId,
+        text: text.slice(0, 4000),
+        unfurl_links: false,
+        unfurl_media: false,
+      }),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      throw new Error(`Slack API HTTP ${resp.status}`);
+    }
+    const data = (await resp.json()) as { ok?: boolean; error?: string };
+    if (!data.ok) {
+      throw new Error(`Slack API ${String(data.error || "error")}`);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function startOutboundWorker(): Worker<OutboundJobData> {
   const host = process.env.REDIS_HOST ?? (() => { throw new Error("Missing REDIS_HOST"); })();
   const port = Number(process.env.REDIS_PORT || "6379");
-  const deliveryEnabled = process.env.TELEGRAM_DELIVERY_ENABLED === "true";
+  const telegramDeliveryEnabled = process.env.TELEGRAM_DELIVERY_ENABLED === "true";
+  const slackDeliveryEnabled = process.env.SLACK_DELIVERY_ENABLED === "true";
   const pool = createPgPool();
 
   const worker = new Worker<OutboundJobData>(
@@ -167,25 +208,32 @@ export function startOutboundWorker(): Worker<OutboundJobData> {
         throw new Error(`Invalid outbound payload on job ${job.id}`);
       }
 
-      if (channelType !== "telegram") {
+      if (channelType !== "telegram" && channelType !== "slack") {
         return { delivered: false, mode: channelType, stored: true };
       }
 
+      const deliveryEnabled =
+        channelType === "telegram" ? telegramDeliveryEnabled : slackDeliveryEnabled;
       if (!deliveryEnabled) {
         console.log(
-          `[outbound-dry-run] job=${job.id} tenant=${tenantId} conn=${connectionId} chat=${chatId} text=${JSON.stringify(text)}`
+          `[outbound-dry-run] mode=${channelType} job=${job.id} tenant=${tenantId} conn=${connectionId} chat=${chatId} text_chars=${text.length}`
         );
-        return { delivered: false, mode: "dry-run" };
+        return { delivered: false, mode: `${channelType}-dry-run` };
       }
 
-      const conn = await fetchActiveTelegramConnection(
+      const conn = await fetchActiveChannelConnection(
         pool,
         tenantId,
-        connectionId
+        connectionId,
+        channelType
       );
       const token = decryptBotToken(conn.encrypted_credentials);
-      await sendTelegramMessage(token, chatId, text);
-      return { delivered: true, mode: "telegram" };
+      if (channelType === "telegram") {
+        await sendTelegramMessage(token, chatId, text);
+      } else {
+        await sendSlackMessage(token, chatId, text);
+      }
+      return { delivered: true, mode: channelType };
     },
     {
       connection: { host, port },

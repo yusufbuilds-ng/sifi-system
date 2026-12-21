@@ -304,7 +304,7 @@ async def handle_inbound(job, token):
     if "[sifi-core ready" in reply_text:
         raise RuntimeError(f"Refusing to enqueue legacy stub reply for job_id={job_id}")
     logger.info("llm_reply_meta job_id=%s chars=%d", job_id, len(reply_text))
-    out_job_id = f"out-{job_id.removeprefix('tg-')}" if job_id else None
+    out_job_id = f"out-{re.sub(r'^(tg|web|slk)-', '', job_id)}" if job_id else None
     out_payload = {
         "job_id": job_id,
         "direction": "outbound",

@@ -58,3 +58,17 @@ Bounded concurrency of 4 keeps connector execution isolated from inbound LLM job
 - Connectors do not receive Postgres credentials and never call Python directly. All decision points remain in Node BFF.
 - Migration `010_harden_ownership_rls.sql` must be applied before relying on tenant-cast RLS and append-only audit grants in production.
 - Current gap: there is no external connector fleet/mTLS registry yet; the BFF-hosted executor is the supported execution path. `/api/connectors/results` is the scaffold for a future external connector.
+
+## Slack channel flow
+
+1. Slack posts to `POST /webhooks/slack`; Express raw-body middleware preserves the exact bytes for HMAC verification.
+2. Node calls `verifySlackSignature` using `SLACK_SIGNING_SECRET`, `X-Slack-Request-Timestamp`, and `X-Slack-Signature`. Missing secret/headers, stale timestamp (>300s), or mismatched HMAC returns `401` before any parsing or queueing.
+3. `url_verification` challenges are answered directly. Bot messages and message changed/deleted subtypes are ignored.
+4. The event id is deduped with Redis key `sifi:evt:slack:<sha256(event_id)>` via `SET NX EX 86400`; duplicates get `200 deduped:true`.
+5. Node resolves tenant/connection/plan through `public.resolve_slack_channel_context(channel_id)`, a narrow `SECURITY DEFINER` function that only returns active Slack bindings joined to active Slack channel connections and subscriptions. App roles get `EXECUTE` only; no cross-tenant table grants.
+6. Subscription must be `trialing`/`active`, and plan must be `growth` (Pro) or `scale` (Enterprise). Starter tenants get `402`/`403` at binding creation, connect-session creation, and webhook dispatch.
+7. Node enqueues `sifi-inbound` job `slack.message` with server-derived `tenant_id`, `channel_type: "slack"`, `channel_connection_id`, external user/channel ids, text, and link code, then acks `202` without calling Python synchronously.
+8. Python core handles the job exactly like Telegram/web, writes only its owned tables, and publishes `sifi-outbound` with the same `channel_type`.
+9. Node outbound worker reads the active Slack connection, decrypts its token with `CHANNEL_CREDENTIALS_KEY`, and posts to `https://slack.com/api/chat.postMessage` with `Authorization: Bearer <token>`. Delivery is fail-closed unless `SLACK_DELIVERY_ENABLED=true` is supplied by the orchestrator/secret store; otherwise the job returns `slack-dry-run`.
+
+`.env` values are not read, written, or required by this change. `SLACK_SIGNING_SECRET` and `SLACK_DELIVERY_ENABLED` are expected from deployment secrets, not from the repository env file. Rust signature verification is the planned replacement for the Node HMAC check once profiling/security gate requires it.
