@@ -20,6 +20,8 @@ export interface OutboundJobData {
   channel_connection_id?: string;
   external_chat_id?: string;
   text?: string;
+  discord_application_id?: string;
+  discord_interaction_token?: string;
 }
 
 interface ChannelRow {
@@ -178,11 +180,67 @@ async function sendSlackMessage(
   }
 }
 
+async function sendDiscordMessage(
+  botToken: string,
+  channelId: string,
+  text: string
+): Promise<void> {
+  const endpoint = new URL(`https://discord.com/api/v10/channels/${encodeURIComponent(channelId)}/messages`);
+  if (endpoint.hostname !== "discord.com" || endpoint.protocol !== "https:") {
+    throw new Error("Blocked non-Discord egress target");
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const resp = await fetch(endpoint.toString(), {
+      method: "POST",
+      headers: {
+        Authorization: `Bot ${botToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ content: text.slice(0, 2000), allowed_mentions: { parse: [] } }),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      throw new Error(`Discord API HTTP ${resp.status}`);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sendDiscordInteractionFollowup(
+  applicationId: string,
+  interactionToken: string,
+  text: string
+): Promise<void> {
+  const endpoint = new URL(`https://discord.com/api/v10/webhooks/${encodeURIComponent(applicationId)}/${encodeURIComponent(interactionToken)}`);
+  if (endpoint.hostname !== "discord.com" || endpoint.protocol !== "https:") {
+    throw new Error("Blocked non-Discord egress target");
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const resp = await fetch(endpoint.toString(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content: text.slice(0, 2000), allowed_mentions: { parse: [] } }),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      throw new Error(`Discord API HTTP ${resp.status}`);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function startOutboundWorker(): Worker<OutboundJobData> {
   const host = process.env.REDIS_HOST ?? (() => { throw new Error("Missing REDIS_HOST"); })();
   const port = Number(process.env.REDIS_PORT || "6379");
   const telegramDeliveryEnabled = process.env.TELEGRAM_DELIVERY_ENABLED === "true";
   const slackDeliveryEnabled = process.env.SLACK_DELIVERY_ENABLED === "true";
+  const discordDeliveryEnabled = process.env.DISCORD_DELIVERY_ENABLED === "true";
   const pool = createPgPool();
 
   const worker = new Worker<OutboundJobData>(
@@ -208,12 +266,13 @@ export function startOutboundWorker(): Worker<OutboundJobData> {
         throw new Error(`Invalid outbound payload on job ${job.id}`);
       }
 
-      if (channelType !== "telegram" && channelType !== "slack") {
+      if (channelType !== "telegram" && channelType !== "slack" && channelType !== "discord") {
         return { delivered: false, mode: channelType, stored: true };
       }
 
       const deliveryEnabled =
-        channelType === "telegram" ? telegramDeliveryEnabled : slackDeliveryEnabled;
+        channelType === "telegram" ? telegramDeliveryEnabled :
+        channelType === "slack" ? slackDeliveryEnabled : discordDeliveryEnabled;
       if (!deliveryEnabled) {
         console.log(
           `[outbound-dry-run] mode=${channelType} job=${job.id} tenant=${tenantId} conn=${connectionId} chat=${chatId} text_chars=${text.length}`
@@ -230,8 +289,16 @@ export function startOutboundWorker(): Worker<OutboundJobData> {
       const token = decryptBotToken(conn.encrypted_credentials);
       if (channelType === "telegram") {
         await sendTelegramMessage(token, chatId, text);
-      } else {
+      } else if (channelType === "slack") {
         await sendSlackMessage(token, chatId, text);
+      } else {
+        const appId = typeof data.discord_application_id === "string" ? data.discord_application_id : "";
+        const interactionToken = typeof data.discord_interaction_token === "string" ? data.discord_interaction_token : "";
+        if (appId && interactionToken) {
+          await sendDiscordInteractionFollowup(appId, interactionToken, text);
+        } else {
+          await sendDiscordMessage(token, chatId, text);
+        }
       }
       return { delivered: true, mode: channelType };
     },

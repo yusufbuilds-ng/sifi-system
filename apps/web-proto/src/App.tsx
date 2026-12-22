@@ -39,7 +39,6 @@ const CHANNEL_FLOOR: Record<ChannelKey, PlanKey> = {
 };
 
 const TOKEN_KEY = "sifi_session_token";
-const ENABLE_BOOTSTRAP = import.meta.env.VITE_ENABLE_BOOTSTRAP_AUTH === "true";
 
 type DiscoveredChat = {
   chat_id: string;
@@ -72,9 +71,6 @@ export function App() {
   const [ssoReady, setSsoReady] = useState(false);
   const [ssoState, setSsoState] = useState("");
   const [ssoSubject, setSsoSubject] = useState("");
-  const [bootstrapTenant, setBootstrapTenant] = useState("");
-  const [bootstrapKey, setBootstrapKey] = useState("");
-  const [showBootstrap, setShowBootstrap] = useState(false);
 
   const [tab, setTab] = useState<"overview" | "channels" | "chat" | "billing">("overview");
   const [plan, setPlan] = useState<PlanKey>("starter");
@@ -93,6 +89,8 @@ export function App() {
   const [chatMessages, setChatMessages] = useState<Array<{ role: string; content: string; created_at?: string }>>([]);
   const [chatText, setChatText] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
+  const [toolRuns, setToolRuns] = useState<Array<{ id: string; tool_name: string; status: string; latency_ms?: number; created_at?: string }>>([]);
+  const [memories, setMemories] = useState<Array<{ id: string; memory_key?: string; content: string; created_at?: string }>>([]);
 
   const activeCount = useMemo(() => Object.values(connected).filter(Boolean).length, [connected]);
 
@@ -152,6 +150,22 @@ export function App() {
     if (Array.isArray(data.messages)) setChatMessages(data.messages);
   }
 
+  async function loadTelemetry(authToken: string) {
+    const headers = { Authorization: `Bearer ${authToken}` };
+    const [runsRes, memRes] = await Promise.allSettled([
+      fetch("/api/telemetry/tool-runs?limit=20", { headers }),
+      fetch("/api/telemetry/memory?limit=20", { headers }),
+    ]);
+    if (runsRes.status === "fulfilled" && runsRes.value.ok) {
+      const data = await runsRes.value.json().catch(() => ({}));
+      if (Array.isArray(data.tool_runs)) setToolRuns(data.tool_runs);
+    }
+    if (memRes.status === "fulfilled" && memRes.value.ok) {
+      const data = await memRes.value.json().catch(() => ({}));
+      if (Array.isArray(data.memories)) setMemories(data.memories);
+    }
+  }
+
   async function sendChat(e: React.FormEvent) {
     e.preventDefault();
     if (!token || !verified || !chatText.trim()) return;
@@ -180,8 +194,10 @@ export function App() {
   useEffect(() => {
     if (!token || !verified) return;
     void loadChatMessages(token);
+    void loadTelemetry(token);
     const timer = window.setInterval(() => {
       void loadChatMessages(token);
+      void loadTelemetry(token);
     }, 4000);
     return () => window.clearInterval(timer);
   }, [token, verified]);
@@ -215,7 +231,8 @@ export function App() {
       body: JSON.stringify({ email: workEmail.trim() }),
     });
     if (!res.ok) {
-      setNotice("Authentication failed. Verify your corporate credentials or rate limit.");
+      const msg = data?.error === "invalid_credentials" ? "Invalid email or password." : data?.error === "registration_unavailable" ? "Registration unavailable for this workspace." : data?.error === "sso_required" ? "Single sign-on is required for this account." : data?.error === "rate_limited" ? "Too many attempts. Try again later." : "Sign-in could not be completed.";
+        setNotice(msg);
       return;
     }
     const data = await res.json();
@@ -233,7 +250,7 @@ export function App() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.authorize_url) {
-        setNotice("Authentication failed. Contact your workspace administrator.");
+        setNotice("Single sign-on verification could not be completed.");
         return;
       }
       const url = new URL(data.authorize_url);
@@ -261,7 +278,16 @@ export function App() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.token) {
-        setNotice("Authentication failed.");
+        const err = String(data?.error || "");
+        const msg = err === "invalid_credentials" ? "Invalid email or password."
+          : err === "registration_unavailable" ? (view === "register"
+              ? "Account could not be created. Use a different email or sign in."
+              : "Registration is unavailable for this account.")
+          : err === "invalid_request" ? "Check your email and password (minimum 10 characters)."
+          : err === "sso_required" ? "Single sign-on is required for this account."
+          : err === "rate_limited" ? "Too many attempts. Try again later."
+          : (view === "register" ? "Account could not be created." : "Sign-in could not be completed.");
+        setNotice(msg);
         return;
       }
       sessionStorage.setItem(TOKEN_KEY, data.token);
@@ -288,35 +314,21 @@ export function App() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.token) {
-        setNotice("Authentication failed.");
+        const err = String(data?.error || "");
+        const msg = err === "invalid_credentials" ? "Invalid email or password."
+          : err === "registration_unavailable" ? (view === "register"
+              ? "Account could not be created. Use a different email or sign in."
+              : "Registration is unavailable for this account.")
+          : err === "invalid_request" ? "Check your email and password (minimum 10 characters)."
+          : err === "sso_required" ? "Single sign-on is required for this account."
+          : err === "rate_limited" ? "Too many attempts. Try again later."
+          : (view === "register" ? "Account could not be created." : "Sign-in could not be completed.");
+        setNotice(msg);
         return;
       }
       sessionStorage.setItem(TOKEN_KEY, data.token);
       setToken(data.token);
       setPassword("");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function submitBootstrap(e: React.FormEvent) {
-    e.preventDefault();
-    setNotice(null);
-    setBusy(true);
-    try {
-      const res = await fetch("/api/auth/session", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-bootstrap-key": bootstrapKey },
-        body: JSON.stringify({ tenant_id: bootstrapTenant.trim() }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.token) {
-        setNotice("Authentication failed.");
-        return;
-      }
-      sessionStorage.setItem(TOKEN_KEY, data.token);
-      setToken(data.token);
-      setBootstrapKey("");
     } finally {
       setBusy(false);
     }
@@ -476,181 +488,77 @@ export function App() {
 
   if (!token || !verified) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#f8fafc] px-4 py-10 font-['Inter',sans-serif] text-[#0f172a]">
-        <div className="w-full max-w-md rounded-xl border border-[#e2e8f0] bg-white p-7">
-          <div className="flex items-center justify-between border-b border-[#f1f5f9] pb-4">
-            <div>
-              <p className="font-['Plus_Jakarta_Sans',sans-serif] text-lg font-bold tracking-tight">Sifi</p>
-              <p className="text-xs text-[#64748b]">Enterprise Tenant Gateway</p>
+      <div className="min-h-screen bg-slate-50 px-4 font-['Inter',sans-serif] text-slate-900">
+        <div className="mx-auto flex min-h-screen max-w-sm items-center justify-center py-10">
+          <div className="w-full rounded-sm border border-slate-200 bg-white p-6">
+            <div className="flex items-center justify-between gap-4 border-b border-slate-200 pb-4">
+              <p className="font-['Plus_Jakarta_Sans',sans-serif] text-lg font-semibold tracking-tight text-slate-900">Sifi</p>
+              <div className="flex shrink-0 rounded-sm border border-slate-200 bg-slate-50 p-0.5 text-xs">
+                <button type="button" onClick={() => { setView("signin"); setNotice(null); }} className={`rounded-sm px-2.5 py-1 whitespace-nowrap ${view === "signin" ? "bg-white font-semibold text-slate-900" : "text-slate-600"}`}>Sign in</button>
+                <button type="button" onClick={() => { setView("register"); setNotice(null); }} className={`rounded-sm px-2.5 py-1 whitespace-nowrap ${view === "register" ? "bg-white font-semibold text-slate-900" : "text-slate-600"}`}>Create account</button>
+              </div>
             </div>
-            <div className="flex rounded-lg border border-[#e2e8f0] bg-[#f8fafc] p-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() => {
-                  setView("signin");
-                  setNotice(null);
-                }}
-                className={`rounded-md px-2.5 py-1 ${view === "signin" ? "bg-white font-semibold" : "text-[#475569]"}`}
-              >
-                Sign in
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setView("register");
-                  setNotice(null);
-                }}
-                className={`rounded-md px-2.5 py-1 ${view === "register" ? "bg-white font-semibold" : "text-[#475569]"}`}
-              >
-                Provision
-              </button>
-            </div>
+
+            {notice && (
+              <div className="mt-4 rounded-sm border border-amber-200 bg-amber-50 px-3 py-2.5 text-sm text-slate-800" role="alert">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-amber-800">Notice</p>
+                <p className="mt-1">{notice}</p>
+              </div>
+            )}
+
+            {view === "sso_verify" ? (
+              <form onSubmit={submitSsoExchange} className="mt-5 space-y-3.5">
+                <label className="block">
+                  <span className="mb-1 block text-xs font-medium text-slate-700">SSO state</span>
+                  <input value={ssoState} onChange={(e) => setSsoState(e.target.value)} className="w-full rounded-sm border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900" required />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-xs font-medium text-slate-700">Work email</span>
+                  <input type="email" value={workEmail} onChange={(e) => setWorkEmail(e.target.value)} className="w-full rounded-sm border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900" required />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-xs font-medium text-slate-700">Subject ID</span>
+                  <input value={ssoSubject} onChange={(e) => setSsoSubject(e.target.value)} className="w-full rounded-sm border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900" required />
+                </label>
+                <button type="submit" disabled={busy} className="w-full rounded-sm bg-slate-900 py-2.5 text-sm font-medium text-white disabled:opacity-60">{busy ? "Verifying..." : "Verify SSO"}</button>
+              </form>
+            ) : (
+              <form onSubmit={submitCredentials} className="mt-5 space-y-3.5">
+                <label className="block">
+                  <span className="mb-1 block text-xs font-medium text-slate-700">Work email</span>
+                  <input type="email" value={workEmail} onChange={(e) => setWorkEmail(e.target.value)} autoComplete="email" className="w-full rounded-sm border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900" required />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-xs font-medium text-slate-700">Password</span>
+                  <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete={view === "register" ? "new-password" : "current-password"} minLength={view === "register" ? 10 : undefined} placeholder={view === "register" ? "Minimum 10 characters" : undefined} className="w-full rounded-sm border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900" required />
+                </label>
+                {view === "register" && (
+                  <label className="block">
+                    <span className="mb-1 block text-xs font-medium text-slate-700">Plan</span>
+                    <select value={registerPlan} onChange={(e) => setRegisterPlan(e.target.value as PlanKey)} className="w-full rounded-sm border border-slate-300 bg-white px-3 py-2 text-sm focus:border-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900">
+                      <option value="starter">Starter</option>
+                      <option value="growth">Growth</option>
+                      <option value="scale">Scale</option>
+                    </select>
+                  </label>
+                )}
+                <button type="submit" disabled={busy} className="w-full rounded-sm bg-slate-900 py-2.5 text-sm font-medium text-white disabled:opacity-60">{busy ? "Processing..." : view === "register" ? "Create account" : "Sign in"}</button>
+              </form>
+            )}
+
+            {ssoReady && (
+              <div className="mt-4 border-t border-slate-200 pt-4">
+                <button type="button" onClick={() => void startSso()} disabled={busy} className="w-full rounded-sm border border-slate-300 bg-white py-2 text-sm font-medium text-slate-700 disabled:opacity-50">Continue with SSO</button>
+              </div>
+            )}
           </div>
-
-          {notice && (
-            <div className="mt-4 rounded-lg border border-[#e2e8f0] bg-[#f8fafc] px-3.5 py-2.5 text-xs text-[#334155]">
-              {notice}
-            </div>
-          )}
-
-          {authMode !== "dev" && (
-            <div className="mt-4 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] px-3.5 py-2.5 text-xs text-[#475569]">
-              External identity verification is active. Sign in through your organization identity provider and continue with the issued BFF session.
-            </div>
-          )}
-
-          {view === "sso_verify" ? (
-            <form onSubmit={submitSsoExchange} className="mt-5 space-y-3.5">
-              <input
-                value={ssoState}
-                onChange={(e) => setSsoState(e.target.value)}
-                placeholder="OIDC state token"
-                className="w-full rounded-lg border border-[#cbd5e1] px-3 py-2 text-sm"
-                required
-              />
-              <input
-                value={ssoSubject}
-                onChange={(e) => setSsoSubject(e.target.value)}
-                placeholder="IdP subject identifier"
-                className="w-full rounded-lg border border-[#cbd5e1] px-3 py-2 text-sm"
-                required
-              />
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full rounded-lg bg-[#0f172a] py-2.5 text-sm font-medium text-white disabled:opacity-60"
-              >
-                {busy ? "Verifying assertion..." : "Complete SSO Sign-In"}
-              </button>
-            </form>
-          ) : (
-            <form onSubmit={submitCredentials} className="mt-5 space-y-3.5">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[#334155]">Corporate email</label>
-                <input
-                  type="email"
-                  value={workEmail}
-                  onChange={(e) => {
-                    setWorkEmail(e.target.value);
-                    setSsoReady(false);
-                  }}
-                  onBlur={() => void discoverDomain()}
-                  placeholder="name@company.com"
-                  className="w-full rounded-lg border border-[#cbd5e1] px-3 py-2 text-sm"
-                  required
-                />
-              </div>
-
-              {ssoReady && view === "signin" && (
-                <button
-                  type="button"
-                  onClick={() => void startSso()}
-                  disabled={busy}
-                  className="w-full rounded-lg border border-[#0f172a] bg-white py-2 text-sm font-medium text-[#0f172a]"
-                >
-                  Continue with Corporate SSO (OIDC)
-                </button>
-              )}
-
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[#334155]">Password</label>
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder={view === "register" ? "Minimum 10 characters" : "Enter password"}
-                  minLength={view === "register" ? 10 : 1}
-                  className="w-full rounded-lg border border-[#cbd5e1] px-3 py-2 text-sm"
-                  required
-                />
-              </div>
-
-              {view === "register" && (
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-[#334155]">Entitlement tier</label>
-                  <select
-                    value={registerPlan}
-                    onChange={(e) => setRegisterPlan(e.target.value as PlanKey)}
-                    className="w-full rounded-lg border border-[#cbd5e1] px-3 py-2 text-sm"
-                  >
-                    <option value="starter">Starter — 1 channel ($29/mo)</option>
-                    <option value="growth">Growth — 3 channels ($99/mo)</option>
-                    <option value="scale">Scale — 5 channels ($299/mo)</option>
-                  </select>
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full rounded-lg bg-[#0f172a] py-2.5 text-sm font-medium text-white disabled:opacity-60"
-              >
-                {busy ? "Verifying..." : view === "register" ? "Provision Tenant Workspace" : "Sign In"}
-              </button>
-            </form>
-          )}
-
-          {ENABLE_BOOTSTRAP && (
-            <div className="mt-5 border-t border-[#f1f5f9] pt-3">
-              <button
-                type="button"
-                onClick={() => setShowBootstrap((s) => !s)}
-                className="text-xs text-[#64748b] underline"
-              >
-                {showBootstrap ? "Hide service bootstrap" : "Service bootstrap key"}
-              </button>
-              {showBootstrap && (
-                <form onSubmit={submitBootstrap} className="mt-2.5 space-y-2">
-                  <input
-                    value={bootstrapTenant}
-                    onChange={(e) => setBootstrapTenant(e.target.value)}
-                    placeholder="Tenant UUID"
-                    className="w-full rounded-lg border border-[#cbd5e1] px-3 py-1.5 text-xs"
-                    required
-                  />
-                  <input
-                    type="password"
-                    value={bootstrapKey}
-                    onChange={(e) => setBootstrapKey(e.target.value)}
-                    placeholder="Bootstrap key"
-                    className="w-full rounded-lg border border-[#cbd5e1] px-3 py-1.5 text-xs"
-                    required
-                  />
-                  <button type="submit" className="w-full rounded-lg bg-[#334155] py-1.5 text-xs text-white">
-                    Issue Session Token
-                  </button>
-                </form>
-              )}
-            </div>
-          )}
         </div>
       </div>
     );
   }
-
   return (
-    <div className="min-h-screen bg-[#f8fafc] font-['Inter',sans-serif] text-[#0f172a]">
-      <header className="border-b border-[#e2e8f0] bg-white">
+    <div className="min-h-screen bg-slate-50 font-['Inter',sans-serif] text-slate-900">
+      <header className="border-b border-slate-200 bg-white">
         <div className="mx-auto flex max-w-5xl items-center justify-between px-6 py-4">
           <div className="flex items-center gap-6">
             <span className="font-['Plus_Jakarta_Sans',sans-serif] text-lg font-bold">Sifi</span>
@@ -660,7 +568,7 @@ export function App() {
                   key={t}
                   onClick={() => setTab(t)}
                   className={`rounded-md px-3 py-1.5 font-medium capitalize ${
-                    tab === t ? "bg-[#0f172a] text-white" : "text-[#475569] hover:bg-[#f1f5f9]"
+                    tab === t ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-100"
                   }`}
                 >
                   {t}
@@ -669,7 +577,7 @@ export function App() {
             </nav>
           </div>
           <div className="flex items-center gap-3">
-            <span className="rounded-full bg-[#ecfdf5] px-3 py-1 text-xs font-medium text-[#065f46]">
+            <span className="rounded-sm border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-700">
               {PLANS[plan].name} · {activeCount}/{maxChannels} channels
             </span>
             <button
@@ -678,7 +586,7 @@ export function App() {
                 setToken("");
                 setVerified(false);
               }}
-              className="text-xs text-[#475569]"
+              className="text-xs text-slate-600"
             >
               Sign out
             </button>
@@ -688,18 +596,19 @@ export function App() {
 
       <main className="mx-auto max-w-5xl space-y-6 px-6 py-8">
         {notice && (
-          <div className="rounded-lg border border-[#e2e8f0] bg-white px-4 py-3 text-sm text-[#334155]">
-            {notice}
+          <div className="rounded-sm border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-slate-800" role="alert">
+            <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-amber-800">Action required</p>
+            <p className="mt-1">{notice}</p>
           </div>
         )}
         {connectSession && (
-          <div className="space-y-3 rounded-xl border border-[#cbd5e1] bg-white p-4 text-sm">
+          <div className="space-y-3 rounded-sm border border-slate-200 bg-white p-4 text-sm">
             <div className="flex items-center justify-between">
               <div>
                 <p className="font-semibold capitalize">
                   {connectSession.channel_type} Connect Session ({connectSession.status.replace("_", " ")})
                 </p>
-                <p className="text-xs text-[#475569]">
+                <p className="text-xs text-slate-600">
                   Add Sifi as an admin in your target group. Verified admin groups appear below.
                 </p>
               </div>
@@ -709,39 +618,39 @@ export function App() {
                     href={connectSession.connect_url}
                     target="_blank"
                     rel="noreferrer"
-                    className="rounded-lg border border-[#cbd5e1] px-3 py-1.5 text-xs font-medium text-[#0f172a]"
+                    className="rounded-sm border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-900"
                   >
                     Open Telegram Group Picker
                   </a>
                 )}
                 <button
                   onClick={() => void pollConnectSession(connectSession.id, token!)}
-                  className="text-xs text-[#0f172a] underline"
+                  className="text-xs text-slate-900 underline"
                 >
                   Refresh
                 </button>
                 <button
                   onClick={() => setConnectSession(null)}
-                  className="text-xs text-[#475569]"
+                  className="text-xs text-slate-600"
                 >
                   Close
                 </button>
               </div>
             </div>
             {(connectSession.discovered_chats || []).length > 0 ? (
-              <div className="divide-y divide-[#e2e8f0] rounded-lg border border-[#e2e8f0]">
+              <div className="divide-y divide-slate-200 rounded-sm border border-slate-200">
                 {(connectSession.discovered_chats || []).map((chat) => (
                   <div key={chat.chat_id} className="flex items-center justify-between px-3 py-2.5">
                     <div>
-                      <p className="font-medium text-[#0f172a]">{chat.title || chat.chat_id}</p>
-                      <p className="text-xs text-[#64748b]">
+                      <p className="font-medium text-slate-900">{chat.title || chat.chat_id}</p>
+                      <p className="text-xs text-slate-500">
                         {chat.chat_type || "group"} · {chat.verified_admin ? "Admin verified" : "Pending check"}
                       </p>
                     </div>
                     <button
                       disabled={bindingBusy || !chat.verified_admin}
                       onClick={() => void selectDiscoveredChat(connectSession.id, chat.chat_id)}
-                      className="rounded-lg bg-[#0f172a] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+                      className="rounded-sm bg-slate-900 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
                     >
                       Bind Group
                     </button>
@@ -749,15 +658,15 @@ export function App() {
                 ))}
               </div>
             ) : (
-              <p className="text-xs text-[#64748b]">Waiting for admin group discovery webhook...</p>
+              <p className="text-xs text-slate-500">Waiting for admin group discovery webhook...</p>
             )}
           </div>
         )}
         {linkCode && (
-          <div className="rounded-lg border border-[#e2e8f0] bg-white px-4 py-2.5 text-xs text-[#475569]">
+          <div className="rounded-sm border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-600">
             <button
               onClick={() => setShowManualFallback((v) => !v)}
-              className="font-medium text-[#0f172a] underline"
+              className="font-medium text-slate-900 underline"
             >
               {showManualFallback ? "Hide manual /link fallback" : "Show manual /link fallback"}
             </button>
@@ -766,49 +675,99 @@ export function App() {
                 <span>
                   Fallback only: send <strong className="font-mono">/link {linkCode}</strong> in your target bot chat.
                 </span>
-                <button onClick={() => setLinkCode(null)} className="text-[#475569]">Dismiss</button>
+                <button onClick={() => setLinkCode(null)} className="text-slate-600">Dismiss</button>
               </div>
             )}
           </div>
         )}
 
         {tab === "overview" && (
-          <section className="grid gap-4 sm:grid-cols-4">
-            <div className="rounded-xl border border-[#e2e8f0] bg-white p-5">
-              <p className="text-xs uppercase text-[#64748b]">Plan</p>
-              <p className="mt-2 text-2xl font-bold">{PLANS[plan].name}</p>
-              <p className="mt-1 text-xs text-[#64748b]">{billing?.status || "Status unavailable"}</p>
+          <div className="space-y-6">
+            <section className="grid gap-4 sm:grid-cols-4">
+              <div className="rounded-md border border-slate-300 bg-white p-5 ">
+                <p className="text-xs uppercase tracking-[0.08em] text-slate-500">Plan</p>
+                <p className="mt-2 text-2xl font-semibold tabular-nums text-slate-900">{PLANS[plan].name}</p>
+                <p className="mt-1 text-xs text-slate-500">{billing?.status || "Status unavailable"}</p>
+              </div>
+              <div className="rounded-md border border-slate-300 bg-white p-5 ">
+                <p className="text-xs uppercase tracking-[0.08em] text-slate-500">Channels</p>
+                <p className="mt-2 text-2xl font-semibold tabular-nums text-slate-900">{activeCount} / {maxChannels}</p>
+              </div>
+              <div className="rounded-md border border-slate-300 bg-white p-5 ">
+                <p className="text-xs uppercase tracking-[0.08em] text-slate-500">Connectors</p>
+                <p className="mt-2 text-2xl font-semibold tabular-nums text-slate-900">{connector ? connector.scopes.length : "--"}</p>
+                <p className="mt-1 text-xs text-slate-500">{connector ? `${connector.plan_code} plan scopes` : "Readiness unavailable"}</p>
+              </div>
+              <div className="rounded-md border border-slate-300 bg-white p-5 ">
+                <p className="text-xs uppercase tracking-[0.08em] text-slate-500">Identity</p>
+                <p className="mt-2 text-lg font-semibold capitalize text-slate-900">{identity?.identity?.provider || authMode}</p>
+                <p className="mt-1 text-xs text-slate-500">{identity?.identity?.role || "Role unavailable"}</p>
+              </div>
+            </section>
+
+            <div className="rounded-sm border border-slate-200 bg-white p-5">
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <h3 className="text-sm font-semibold tracking-wide text-slate-900">Channel status</h3>
+                  <p className="mt-1 text-xs text-slate-500">Tenant-scoped channel posture.</p>
+                </div>
+                <p className="text-[11px] tabular-nums text-slate-500">{activeCount}/{maxChannels} active</p>
+              </div>
+              <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                {([
+                  ["Web", "Session-authenticated", true],
+                  ["Telegram", connected.telegram ? "Connected" : "Not connected", connected.telegram],
+                  ["Slack", connected.slack ? "Connected" : "Not connected", connected.slack],
+                  ["Discord", connected.discord ? "Connected" : "Not connected", connected.discord],
+                ] as const).map(([name, status, ok]) => (
+                  <div key={name} className="rounded-sm border border-slate-200 bg-slate-50 px-3 py-3">
+                    <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-slate-500">{name}</p>
+                    <p className={`mt-2 text-sm font-medium ${ok ? "text-slate-900" : "text-slate-600"}`}>{status}</p>
+                  </div>
+                ))}
+              </div>
             </div>
-            <div className="rounded-xl border border-[#e2e8f0] bg-white p-5">
-              <p className="text-xs uppercase text-[#64748b]">Channels</p>
-              <p className="mt-2 text-2xl font-bold">{activeCount} / {maxChannels}</p>
+
+            <div className="grid gap-6 lg:grid-cols-2">
+              <div className="rounded-sm border border-slate-200 bg-white p-5">
+                <h3 className="text-sm font-semibold tracking-wide text-slate-900">Tool runs</h3>
+                <p className="mt-1 text-xs text-slate-500">Recent tenant-scoped tool executions (read-only).</p>
+                <div className="mt-4 max-h-72 overflow-y-auto rounded-sm border border-slate-200">
+                  {toolRuns.length === 0 ? <p className="p-4 text-sm text-slate-500">No tool runs recorded.</p> : (
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-50 text-slate-500"><tr><th className="px-3 py-2 font-medium">Tool</th><th className="px-3 py-2 font-medium">Status</th><th className="px-3 py-2 font-medium">Latency</th></tr></thead>
+                      <tbody>{toolRuns.map((r) => <tr key={r.id} className="border-t border-slate-100"><td className="px-3 py-2 font-mono text-slate-700">{r.tool_name}</td><td className="px-3 py-2 text-slate-700">{r.status}</td><td className="px-3 py-2 tabular-nums text-slate-500">{r.latency_ms ?? "—"} ms</td></tr>)}</tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+              <div className="rounded-sm border border-slate-200 bg-white p-5">
+                <h3 className="text-sm font-semibold tracking-wide text-slate-900">Memory records</h3>
+                <p className="mt-1 text-xs text-slate-500">Recent tenant-scoped memory entries (read-only).</p>
+                <div className="mt-4 max-h-72 space-y-2 overflow-y-auto">
+                  {memories.length === 0 ? <p className="text-sm text-slate-500">No memory records.</p> : memories.map((m) => (
+                    <div key={m.id} className="rounded-sm border border-slate-200 bg-slate-50 p-3">
+                      <p className="text-[11px] font-medium uppercase tracking-wide text-slate-500">{m.memory_key || "memory"}</p>
+                      <p className="mt-1 whitespace-pre-wrap break-words text-xs text-slate-700">{m.content}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
-            <div className="rounded-xl border border-[#e2e8f0] bg-white p-5">
-              <p className="text-xs uppercase text-[#64748b]">Connectors</p>
-              <p className="mt-2 text-2xl font-bold">{connector ? connector.scopes.length : "--"}</p>
-              <p className="mt-1 text-xs text-[#64748b]">
-                {connector ? `${connector.plan_code} plan scopes` : "Readiness unavailable"}
-              </p>
-            </div>
-            <div className="rounded-xl border border-[#e2e8f0] bg-white p-5">
-              <p className="text-xs uppercase text-[#64748b]">Identity</p>
-              <p className="mt-2 text-lg font-semibold capitalize">{identity?.identity?.provider || authMode}</p>
-              <p className="mt-1 text-xs text-[#64748b]">{identity?.identity?.role || "Role unavailable"}</p>
-            </div>
-          </section>
+          </div>
         )}
 
         {tab === "channels" && (
           <section className="grid gap-4 md:grid-cols-3">
             {(["telegram", "slack", "discord"] as ChannelKey[]).map((key) => (
-              <div key={key} className="rounded-xl border border-[#e2e8f0] bg-white p-5">
+              <div key={key} className="rounded-sm border border-slate-200 bg-white p-5">
                 <h2 className="font-semibold capitalize">{key}</h2>
-                <p className="mt-1 text-xs text-[#64748b]">
+                <p className="mt-1 text-xs text-slate-500">
                   {PLANS[CHANNEL_FLOOR[key]].name}+ required · {connector?.commands.length ?? "--"} connector actions
                 </p>
                 <button
                   onClick={() => void toggleChannel(key)}
-                  className="mt-4 w-full rounded-lg bg-[#0f172a] px-4 py-2 text-sm font-medium text-white"
+                  className="mt-4 w-full rounded-sm bg-slate-900 px-4 py-2 text-sm font-medium text-white"
                 >
                   {connected[key] ? "Disconnect" : "Connect"}
                 </button>
@@ -818,18 +777,18 @@ export function App() {
         )}
 
         {tab === "chat" && (
-          <section className="rounded-xl border border-[#e2e8f0] bg-white p-5">
+          <section className="rounded-sm border border-slate-200 bg-white p-5">
             <h2 className="font-semibold">Web chat</h2>
-            <p className="mt-1 text-xs text-[#64748b]">
+            <p className="mt-1 text-xs text-slate-500">
               Messages are queued to the Sifi agent and stored in tenant-scoped history.
             </p>
-            <div className="mt-4 max-h-72 space-y-2 overflow-y-auto rounded-lg border border-[#e2e8f0] bg-[#f8fafc] p-3">
+            <div className="mt-4 max-h-72 space-y-2 overflow-y-auto rounded-sm border border-slate-200 bg-slate-50 p-3">
               {chatMessages.length === 0 && (
-                <p className="text-xs text-[#64748b]">No messages yet.</p>
+                <p className="text-xs text-slate-500">No messages recorded.</p>
               )}
               {chatMessages.map((m, i) => (
-                <div key={`${m.created_at || i}-${i}`} className="rounded-lg bg-white px-3 py-2 text-sm">
-                  <span className="mr-2 text-xs font-semibold uppercase text-[#64748b]">{m.role}</span>
+                <div key={`${m.created_at || i}-${i}`} className="rounded-sm bg-white px-3 py-2 text-sm">
+                  <span className="mr-2 text-xs font-semibold uppercase text-slate-500">{m.role}</span>
                   <span className="whitespace-pre-wrap">{m.content}</span>
                 </div>
               ))}
@@ -840,12 +799,12 @@ export function App() {
                 onChange={(e) => setChatText(e.target.value)}
                 placeholder="Message Sifi"
                 maxLength={4000}
-                className="flex-1 rounded-lg border border-[#cbd5e1] px-3 py-2 text-sm"
+                className="flex-1 rounded-sm border border-slate-300 px-3 py-2 text-sm"
               />
               <button
                 type="submit"
                 disabled={chatBusy || !chatText.trim()}
-                className="rounded-lg bg-[#0f172a] px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+                className="rounded-sm bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
               >
                 {chatBusy ? "Sending..." : "Send"}
               </button>
@@ -855,14 +814,14 @@ export function App() {
 
         {tab === "billing" && (
           <section className="space-y-4">
-            <div className="rounded-xl border border-[#e2e8f0] bg-white p-5">
+            <div className="rounded-sm border border-slate-200 bg-white p-5">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
-                  <p className="text-xs uppercase text-[#64748b]">Subscription</p>
+                  <p className="text-xs uppercase text-slate-500">Subscription</p>
                   <p className="mt-1 text-lg font-semibold">
                     {PLANS[plan].name} · {billing?.status || "unknown"}
                   </p>
-                  <p className="mt-1 text-xs text-[#475569]">
+                  <p className="mt-1 text-xs text-slate-600">
                     {billing?.customer_ready
                       ? "Billing account ready."
                       : "No billing account has been created for this workspace."}
@@ -871,7 +830,7 @@ export function App() {
                 <button
                   onClick={() => void openBillingPortal()}
                   disabled={busy || !billing?.customer_ready}
-                  className="rounded-lg border border-[#cbd5e1] px-4 py-2 text-sm font-medium text-[#0f172a] disabled:opacity-50"
+                  className="rounded-sm border border-slate-300 px-4 py-2 text-sm font-medium text-slate-900 disabled:opacity-50"
                 >
                   Manage Billing
                 </button>
@@ -879,14 +838,14 @@ export function App() {
             </div>
             <div className="grid gap-4 md:grid-cols-3">
               {(Object.keys(PLANS) as PlanKey[]).map((k) => (
-                <div key={k} className="rounded-xl border border-[#e2e8f0] bg-white p-5">
+                <div key={k} className="rounded-sm border border-slate-200 bg-white p-5">
                   <h2 className="font-semibold">{PLANS[k].name}</h2>
                   <p className="mt-1 text-2xl font-bold">{PLANS[k].price}</p>
-                  <p className="mt-1 text-sm text-[#475569]">{PLANS[k].summary}</p>
+                  <p className="mt-1 text-sm text-slate-600">{PLANS[k].summary}</p>
                   <button
                     onClick={() => void (authMode === "dev" ? selectPlan(k) : startCheckout(k))}
                     disabled={busy || plan === k}
-                    className="mt-4 w-full rounded-lg bg-[#0f172a] px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+                    className="mt-4 w-full rounded-sm bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
                   >
                     {plan === k
                       ? "Current Plan"

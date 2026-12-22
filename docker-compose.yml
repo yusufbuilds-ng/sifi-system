@@ -74,6 +74,9 @@ services:
       context: ./apps/python-core
       dockerfile: Dockerfile
     container_name: sifi-python-core
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
     environment:
       REDIS_HOST: redis
       REDIS_PORT: 6379
@@ -82,6 +85,10 @@ services:
       POSTGRES_DB: ${POSTGRES_DB}
       SIFI_CORE_DB_USER: ${SIFI_CORE_DB_USER}
       SIFI_CORE_DB_PASSWORD: ${SIFI_CORE_DB_PASSWORD}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      LLM_PROVIDER: ${LLM_PROVIDER:-groq}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.groq.com/openai/v1}
+      LLM_MODEL: ${LLM_MODEL:-openai/gpt-oss-120b}
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:

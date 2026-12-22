@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
 import type { Request, Response, NextFunction } from "express";
-import { devAuthEnabled } from "./authMode.js";
 
 export interface TenantRequest extends Request {
   tenantId?: string;
@@ -70,7 +69,7 @@ export function requireTenantSession(req: TenantRequest, res: Response, next: Ne
   const auth = req.header("authorization") || "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
   const session = token ? verifyTenantSession(token) : null;
-  if (!session || (session.source === "bootstrap" && !devAuthEnabled())) {
+  if (!session) {
     return res.status(401).json({ ok: false, error: "invalid_session" });
   }
   req.tenantId = session.tenantId;

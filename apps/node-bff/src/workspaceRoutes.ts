@@ -1,10 +1,8 @@
 import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { Pool } from "pg";
-import { signTenantSession, type TenantRequest } from "./tenantAuth.js";
+import type { TenantRequest } from "./tenantAuth.js";
 import { requireIdentity } from "./identityAuth.js";
-import { bootstrapEnabled } from "./authMode.js";
-import { verifyDiscordSignature } from "./webhookVerify.js";
 import { claimEventDedup, extractLinkCode, inboundQueue } from "./ingressQueue.js";
 import { channelAllowedForPlan, isPlanCode, planChannelLimit } from "./planPolicy.js";
 
@@ -37,38 +35,6 @@ function getPool(): Pool {
 
 export const workspaceRouter = Router();
 
-// Bootstrap a signed session token for a known tenant (replace with password/SSO login in prod)
-workspaceRouter.post("/api/auth/session", asyncRoute(async (req, res) => {
-  if (!bootstrapEnabled()) {
-    return res.status(403).json({ ok: false, error: "bootstrap_disabled" });
-  }
-  const tenantId = String(req.body?.tenant_id || "").trim();
-  const bootstrapKey = req.header("x-bootstrap-key") || "";
-  const expectedKey = process.env.SESSION_BOOTSTRAP_KEY || "";
-  if (!expectedKey || bootstrapKey !== expectedKey || !tenantId) {
-    return res.status(401).json({ ok: false, error: "unauthorized_bootstrap" });
-  }
-  const client = await getPool().connect();
-  try {
-    await client.query("BEGIN");
-    await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
-    const sub = await client.query(
-      "SELECT tenant_id FROM public.tenant_subscriptions WHERE tenant_id = $1::uuid",
-      [tenantId]
-    );
-    await client.query("COMMIT");
-    if (!sub.rowCount) {
-      return res.status(404).json({ ok: false, error: "tenant_not_found" });
-    }
-    return res.json({ ok: true, token: signTenantSession(tenantId), tenant_id: tenantId });
-  } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw err;
-  } finally {
-    client.release();
-  }
-}));
-
 workspaceRouter.get("/api/workspace", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const client = await getPool().connect();
@@ -92,6 +58,58 @@ workspaceRouter.get("/api/workspace", requireIdentity, asyncRoute(async (req: Te
       }
     }
     return res.json({ ok: true, tenant_id: tenantId, subscription: sub, connected, bindings: bindRes.rows });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}));
+
+workspaceRouter.get("/api/telemetry/tool-runs", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
+  const tenantId = req.tenantId!;
+  const limitRaw = Number(req.query?.limit ?? 20);
+  const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(1, Math.trunc(limitRaw))) : 20;
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+    const r = await client.query(
+      `SELECT id, tool_name, status, latency_ms, input_payload, output_payload, created_at
+       FROM public.tool_runs
+       WHERE tenant_id = $1::uuid
+       ORDER BY created_at DESC
+       LIMIT $2`,
+      [tenantId, limit]
+    );
+    await client.query("COMMIT");
+    return res.json({ ok: true, tool_runs: r.rows });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}));
+
+workspaceRouter.get("/api/telemetry/memory", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
+  const tenantId = req.tenantId!;
+  const limitRaw = Number(req.query?.limit ?? 20);
+  const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(1, Math.trunc(limitRaw))) : 20;
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+    const r = await client.query(
+      `SELECT id, tier, memory_key, content, metadata, created_at, updated_at
+       FROM public.memories
+       WHERE tenant_id = $1::uuid
+       ORDER BY created_at DESC
+       LIMIT $2`,
+      [tenantId, limit]
+    );
+    await client.query("COMMIT");
+    return res.json({ ok: true, memories: r.rows });
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
     throw err;
@@ -215,18 +233,4 @@ workspaceRouter.post("/api/subscription/plan", requireIdentity, asyncRoute(async
   } finally {
     client.release();
   }
-}));
-
-workspaceRouter.post("/webhooks/discord", asyncRoute(async (req, res) => {
-  const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body || {}));
-  const ok = verifyDiscordSignature(
-    process.env.DISCORD_PUBLIC_KEY,
-    req.header("x-signature-timestamp"),
-    rawBody,
-    req.header("x-signature-ed25519")
-  );
-  if (!ok) return res.status(401).json({ ok: false, error: "invalid_discord_signature" });
-  const parsed = JSON.parse(rawBody.toString("utf8")) as { type?: number };
-  if (parsed.type === 1) return res.json({ type: 1 });
-  return res.status(202).json({ ok: true, channel: "discord", queued: false });
 }));

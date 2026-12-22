@@ -3,7 +3,6 @@ import { Router } from "express";
 import { Pool } from "pg";
 import { signTenantSession } from "./tenantAuth.js";
 import { enforceAuthRateLimit } from "./enterpriseAuth.js";
-import { bootstrapEnabled } from "./authMode.js";
 
 const PLAN_CAPS: Record<"starter" | "growth" | "scale", number> = {
   starter: 1,
@@ -48,9 +47,6 @@ const DUMMY_HASH = hashPassword("sifi-dummy-timing-guard");
 export const authRouter = Router();
 
 authRouter.post("/api/auth/register", async (req, res) => {
-  if (!bootstrapEnabled()) {
-    return res.status(403).json({ ok: false, error: "password_auth_disabled" });
-  }
   const email = String(req.body?.email || "").trim().toLowerCase();
   if (!(await enforceAuthRateLimit(req, res, email))) return;
   const password = String(req.body?.password || "");
@@ -99,9 +95,6 @@ authRouter.post("/api/auth/register", async (req, res) => {
 });
 
 authRouter.post("/api/auth/login", async (req, res) => {
-  if (!bootstrapEnabled()) {
-    return res.status(403).json({ ok: false, error: "password_auth_disabled" });
-  }
   const email = String(req.body?.email || "").trim().toLowerCase();
   if (!(await enforceAuthRateLimit(req, res, email))) return;
   const password = String(req.body?.password || "");

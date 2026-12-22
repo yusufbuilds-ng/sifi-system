@@ -1,7 +1,6 @@
 import crypto from "node:crypto";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { Pool } from "pg";
-import { devAuthEnabled } from "./authMode.js";
 import { verifyTenantSession, type TenantRequest } from "./tenantAuth.js";
 
 export type IdentityProvider = "clerk" | "auth0" | "dev" | "sso";
@@ -219,7 +218,7 @@ async function resolveRequest(req: Request): Promise<IdentityResolution | null> 
 
   const session = verifyTenantSession(token);
   if (!session) return null;
-  if (session.source === "bootstrap" && !devAuthEnabled()) {
+  if (session.source !== "bootstrap" && session.source !== "sso") {
     throw new IdentityError(401, "invalid_identity");
   }
   return resolveSessionMembership(session.tenantId, session.source === "sso" ? "sso" : "dev");
@@ -256,9 +255,8 @@ identityRouter.get("/api/auth/config", (_req, res) => {
   const providers = loadIdentityProviders();
   return res.json({
     ok: true,
-    mode: providers.length > 0 ? "external" : devAuthEnabled() ? "dev" : "enforced",
+    mode: providers.length > 0 ? "external" : "password",
     providers: providers.map((provider) => provider.name),
-    dev_fallback: devAuthEnabled(),
   });
 });
 

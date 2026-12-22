@@ -5,11 +5,11 @@ import { requireIdentity } from "./identityAuth.js";
 import { channelAllowedForPlan, planChannelLimit } from "./planPolicy.js";
 import pg from "pg";
 const pgPool = new pg.Pool({
-  host: process.env.PG_HOST || "postgres",
-  port: Number(process.env.PG_PORT || 5432),
+  host: process.env.POSTGRES_HOST || process.env.PG_HOST || "postgres",
+  port: Number(process.env.POSTGRES_PORT || process.env.PG_PORT || "5432"),
   database: process.env.POSTGRES_DB || "sifi_db",
-  user: process.env.POSTGRES_USER,
-  password: process.env.POSTGRES_PASSWORD,
+  user: process.env.SIFI_INGRESS_DB_USER || process.env.POSTGRES_USER,
+  password: process.env.SIFI_INGRESS_DB_PASSWORD || process.env.POSTGRES_PASSWORD,
 });
 
 export const connectSessionRouter = Router();
