@@ -1,20 +1,28 @@
 from dataclasses import dataclass
+import os
+
+from .guardrails import require_tenant_id
+
+
+def _default_model() -> str:
+    return (os.getenv("GROQ_MODEL") or os.getenv("LLM_MODEL") or "openai/gpt-oss-120b").strip()
 
 
 @dataclass(frozen=True)
 class TenantInferencePolicy:
     tenant_id: str
-    model: str = "qwen:latest"
+    model: str
     max_context_turns: int = 16
     max_output_tokens: int = 512
 
     @classmethod
     def from_payload(cls, payload: dict) -> "TenantInferencePolicy":
-        tenant_id = str(payload.get("tenant_id", "")).strip()
-        if not tenant_id:
-            raise ValueError("Missing tenant_id in queue payload")
+        tenant_id = require_tenant_id(str(payload.get("tenant_id", "")).strip())
         policy = payload.get("model_policy") or {}
-        model = str(policy.get("model") or "qwen:latest")
+        if not isinstance(policy, dict):
+            policy = {}
+        model = str(policy.get("model") or _default_model()).strip() or _default_model()
+        # Fail closed: do not allow empty model; keep tenant-provided model only as non-empty string.
         turns = int(policy.get("max_context_turns") or 16)
         out_tokens = int(policy.get("max_output_tokens") or 512)
         return cls(
@@ -30,7 +38,7 @@ def build_isolated_messages(
     history: list[dict[str, str]],
     user_text: str,
 ) -> list[dict[str, str]]:
-    trimmed = history[-(policy.max_context_turns * 2) :]
+    trimmed = history[-(policy.max_context_turns * 2):]
     safe_history = [
         {"role": m["role"], "content": m["content"]}
         for m in trimmed

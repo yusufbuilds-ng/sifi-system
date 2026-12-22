@@ -3,16 +3,10 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 from .db import tenant_conn
-
-BUILTIN_TOOLS = (
-    "save_memory",
-    "recall_memory",
-    "update_profile",
-    "select_playbook",
-)
+from .guardrails import prune_tool_output, redact_secrets, require_tenant_id
 
 
 @dataclass(frozen=True)
@@ -53,8 +47,9 @@ TOOLS: dict[str, ToolSpec] = {
 
 
 def load_tenant_registry(tenant_id: str) -> dict[str, ToolSpec]:
+    tid = require_tenant_id(tenant_id)
     registry = dict(TOOLS)
-    with tenant_conn(tenant_id) as conn:
+    with tenant_conn(tid) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -63,20 +58,20 @@ def load_tenant_registry(tenant_id: str) -> dict[str, ToolSpec]:
                 WHERE tenant_id = %s::uuid AND is_enabled = true
                 ORDER BY plugin_name, version DESC
                 """,
-                (tenant_id,),
+                (tid,),
             )
             rows = cur.fetchall()
     for plugin_name, _version, permissions in rows:
         perms = permissions if isinstance(permissions, dict) else {}
         declared = perms.get("tools") if isinstance(perms.get("tools"), list) else []
         for raw in declared:
-            name = str(raw).strip()
+            name = str(raw).strip()[:64]
             if not name or name in registry:
                 continue
             registry[name] = ToolSpec(
                 name=name,
-                description=f"Plugin tool provided by {plugin_name}.",
-                keywords=(name.replace("_", " "), plugin_name),
+                description=f"Plugin tool provided by {str(plugin_name)[:64]}.",
+                keywords=(name.replace("_", " "), str(plugin_name)[:64]),
                 permission=f"plugin:{name}",
                 builtin=False,
             )
@@ -84,14 +79,15 @@ def load_tenant_registry(tenant_id: str) -> dict[str, ToolSpec]:
 
 
 def tool_permissions(tenant_id: str) -> set[str]:
-    with tenant_conn(tenant_id) as conn:
+    tid = require_tenant_id(tenant_id)
+    with tenant_conn(tid) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT permissions FROM public.plugin_versions
                 WHERE tenant_id = %s::uuid AND is_enabled = true
                 """,
-                (tenant_id,),
+                (tid,),
             )
             rows = cur.fetchall()
     allowed: set[str] = set()
@@ -138,10 +134,17 @@ def record_tool_run(
     status: str,
     started: float,
     output: dict[str, Any] | None = None,
+    job_id: str = "",
+    channel_type: str = "",
 ) -> str | None:
+    tid = require_tenant_id(tenant_id)
     if status not in ("pending", "success", "failed", "blocked"):
         raise ValueError("invalid tool run status")
-    with tenant_conn(tenant_id) as conn:
+    safe_payload = prune_tool_output(payload)
+    safe_output = prune_tool_output(output or {})
+    if job_id:
+        safe_payload = {"job_id": str(job_id)[:128], "channel_type": str(channel_type)[:32], "input": safe_payload}
+    with tenant_conn(tid) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -150,10 +153,10 @@ def record_tool_run(
                 RETURNING id
                 """,
                 (
-                    tenant_id,
-                    tool_name[:128],
-                    json.dumps(payload, default=str)[:4000],
-                    json.dumps(output or {}, default=str)[:4000],
+                    tid,
+                    redact_secrets(str(tool_name))[:128],
+                    json.dumps(safe_payload, default=str)[:4000],
+                    json.dumps(safe_output, default=str)[:4000],
                     status,
                     max(0, int((time.monotonic() - started) * 1000)),
                 ),
@@ -179,7 +182,7 @@ class LoopBreaker:
         if time.monotonic() - self.started >= self.max_seconds:
             self.reason = "timeout"
             return False
-        signature = (tool_name, arguments)
+        signature = (str(tool_name), str(arguments))
         if signature == self._last:
             self.repeated += 1
             if self.repeated >= 2:
