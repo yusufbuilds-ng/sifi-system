@@ -52,7 +52,16 @@ chatRouter.post("/api/chat", requireIdentity, asyncRoute(async (req: TenantReque
       await client.query("BEGIN");
       await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
       const tenantConn = await client.query("SELECT id FROM public.channel_connections WHERE tenant_id = $1::uuid AND is_active = true ORDER BY created_at DESC NULLS LAST LIMIT 1", [tenantId]);
-      if (tenantConn.rowCount) { connectionId = String(tenantConn.rows[0].id); } else if (fallbackConnId) { const defConn = await client.query("SELECT id FROM public.channel_connections WHERE id = $1::uuid AND tenant_id = $2::uuid AND is_active = true", [fallbackConnId, tenantId]); if (defConn.rowCount) connectionId = String(defConn.rows[0].id); }
+      if (tenantConn.rowCount) {
+        connectionId = String(tenantConn.rows[0].id);
+      } else if (fallbackConnId) {
+        const defConn = await client.query("SELECT id FROM public.channel_connections WHERE id = $1::uuid AND tenant_id = $2::uuid AND is_active = true", [fallbackConnId, tenantId]);
+        if (defConn.rowCount) connectionId = String(defConn.rows[0].id);
+      }
+      if (!connectionId) {
+        const bindingConn = await client.query("SELECT id FROM public.channel_bindings WHERE tenant_id = $1::uuid AND status = 'active' ORDER BY created_at DESC NULLS LAST LIMIT 1", [tenantId]);
+        if (bindingConn.rowCount) connectionId = String(bindingConn.rows[0].id);
+      }
       await client.query("COMMIT");
     } catch (err) { await client.query("ROLLBACK").catch(() => {}); throw err; } finally { client.release(); }
     if (!connectionId) return res.status(503).json({ ok: false, error: "web_chat_unavailable" });
