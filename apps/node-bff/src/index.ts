@@ -10,6 +10,7 @@ import path from "node:path";
 import express from "express";
 import { Queue } from "bullmq";
 import { getRedisConnectionConfig } from "./redisConfig.js";
+import { redactLogText } from "./logRedact.js";
 import { startOutboundWorker } from "./outboundWorker.js";
 import { claimEventDedup, extractLinkCode, inboundQueue, startInboundWorker } from "./ingressQueue.js";
 import { connectSessionRouter } from "./connectSessionRoutes.js";
@@ -113,7 +114,7 @@ app.post("/webhooks/telegram", async (req, res) => {
       update_id: update.update_id,
       chat_id: String(chat.id),
       chat_type: chatType,
-      title: String(chat.title || ""),
+      has_title: Boolean(chat.title),
       next_status: nextStatus,
       actor_id: actorId,
       has_token: Boolean(botToken),
@@ -130,10 +131,10 @@ app.post("/webhooks/telegram", async (req, res) => {
           memberStatus = String(data?.result?.status || "");
           verifiedAdmin = ["creator", "administrator"].includes(memberStatus);
         } else {
-          console.warn("[tg:getChatMember] non-ok", resp.status, await resp.text().catch(() => ""));
+          console.warn("[tg:getChatMember] non-ok", resp.status, redactLogText(await resp.text().catch(() => "")).slice(0, 200));
         }
       } catch (err) {
-        console.error("[tg:getChatMember] error", err);
+        console.error("[tg:getChatMember] error", redactLogText(err));
         verifiedAdmin = false;
       }
 
@@ -145,9 +146,9 @@ app.post("/webhooks/telegram", async (req, res) => {
             "SELECT * FROM public.record_connect_session_chat($1, $2, $3, $4, $5, NULL)",
             ["telegram", String(chat.id), String(chat.title || ""), chatType, actorId]
           );
-          console.log("[tg:discovery_recorded]", JSON.stringify({ chat_id: String(chat.id), rows: r.rows }));
+          console.log("[tg:discovery_recorded]", JSON.stringify({ chat_id: String(chat.id), row_count: r.rowCount }));
         } catch (err) {
-          console.error("[tg:discovery_record_error]", err);
+          console.error("[tg:discovery_record_error]", redactLogText(err));
         } finally {
           await pool.end().catch(() => {});
         }
@@ -295,9 +296,9 @@ process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
 
 process.on("unhandledRejection", (err) => {
-  console.error("[node-bff] unhandledRejection", err instanceof Error ? err.message : err);
+  console.error("[node-bff] unhandledRejection", redactLogText(err));
 });
 process.on("uncaughtException", (err) => {
-  console.error("[node-bff] uncaughtException", err instanceof Error ? err.message : err);
+  console.error("[node-bff] uncaughtException", redactLogText(err));
   void shutdown("uncaughtException");
 });

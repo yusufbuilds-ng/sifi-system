@@ -3,6 +3,7 @@ import { Router, type NextFunction, type Request, type Response } from "express"
 import { Pool } from "pg";
 import { verifyTenantSession, type TenantRequest } from "./tenantAuth.js";
 import { createPgPool } from "./dbConfig.js";
+import { redactLogText } from "./logRedact.js";
 
 export type IdentityProvider = "clerk" | "auth0" | "dev" | "sso";
 
@@ -243,7 +244,7 @@ export function requireIdentity(req: Request, res: Response, next: NextFunction)
     .catch((err: unknown) => {
       const status = err instanceof IdentityError ? err.status : 503;
       const code = err instanceof IdentityError ? err.code : "identity_unavailable";
-      if (!(err instanceof IdentityError)) console.error("[identity] resolution failed", err);
+      if (!(err instanceof IdentityError)) console.error("[identity] resolution failed", redactLogText(err));
       if (!res.headersSent) return res.status(status).json({ ok: false, error: code });
       return next(err);
     });

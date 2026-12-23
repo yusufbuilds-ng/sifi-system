@@ -232,7 +232,7 @@ async def handle_inbound(job, token):
         logger.warning("Tenant isolation failure job_id=%s err=%s", ctx.job_id, redact_secrets(str(exc))[:200])
         return {"status": "rejected", "reason": "tenant_isolation"}
     except Exception as exc:
-        logger.exception("Inbound turn/reply failed job_id=%s: %s", ctx.job_id, redact_secrets(str(exc))[:300])
+        logger.error("Inbound turn/reply failed job_id=%s err=%s", ctx.job_id, redact_secrets(str(exc))[:300])
         raise
 
     if "[sifi-core ready" in reply_text:
@@ -242,7 +242,7 @@ async def handle_inbound(job, token):
     try:
         await _enqueue_outbound(out_payload, ctx.job_id)
     except Exception as exc:
-        logger.exception("Outbound enqueue failed job_id=%s: %s", ctx.job_id, redact_secrets(str(exc))[:300])
+        logger.error("Outbound enqueue failed job_id=%s err=%s", ctx.job_id, redact_secrets(str(exc))[:300])
         raise
     logger.info("agent_reply_meta job_id=%s chars=%d tools=%s loop=%s", ctx.job_id, len(reply_text), agent_result.tools_used, agent_result.loop_reason)
     return {"status": "ok"}
@@ -255,6 +255,11 @@ async def lifespan(_app: FastAPI):
     worker = Worker("sifi-inbound", handle_inbound, QUEUE_OPTS)
     worker.on("error", lambda err: logger.error(
         "BullMQ worker error: %s", redact_secrets(str(err))[:200]
+    ))
+    worker.on("failed", lambda job, err: logger.error(
+        "BullMQ job failed id=%s queue=sifi-inbound err=%s",
+        _job_log_id(job, getattr(job, "data", {}) or {}),
+        redact_secrets(str(err))[:300],
     ))
     logger.info("BullMQ worker ready on sifi-inbound (outbound=sifi-outbound)")
     await asyncio.sleep(0.2)

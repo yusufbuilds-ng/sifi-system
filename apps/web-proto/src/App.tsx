@@ -40,6 +40,14 @@ const CHANNEL_FLOOR: Record<ChannelKey, PlanKey> = {
 
 const TOKEN_KEY = "sifi_session_token";
 
+function reportClientError(label: string, err: unknown): void {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const safe = raw
+    .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [REDACTED]")
+    .replace(/\b(?:postgres(?:ql)?|rediss?):\/\/[^\s"'<>]+/gi, "[REDACTED_URL]");
+  console.warn(`[web-chat] ${label}: ${safe.slice(0, 300)}`);
+}
+
 type DiscoveredChat = {
   chat_id: string;
   title?: string;
@@ -178,13 +186,22 @@ export function App() {
     }
   }
 
-  async function loadChatMessages(authToken: string) {
-    const res = await fetch("/api/chat/messages", {
-      headers: { Authorization: `Bearer ${authToken}` },
-    });
-    if (!res.ok) return;
-    const data = await res.json();
-    if (Array.isArray(data.messages)) setChatMessages(data.messages);
+  async function loadChatMessages(authToken: string, reportErrors = false) {
+    try {
+      const res = await fetch("/api/chat/messages", {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!res.ok) {
+        if (reportErrors) setNotice("Could not load messages.");
+        reportClientError("loadChatMessages http", `status=${res.status}`);
+        return;
+      }
+      const data = await res.json();
+      if (Array.isArray(data.messages)) setChatMessages(data.messages);
+    } catch (err) {
+      reportClientError("loadChatMessages", err);
+      if (reportErrors) setNotice("Could not load messages.");
+    }
   }
 
   async function loadTenantAuthToken(authToken: string) {
@@ -206,8 +223,8 @@ export function App() {
         created_at: typeof data.created_at === "string" ? data.created_at : null,
       });
       setTenantAuthTokenLoaded(true);
-    } catch {
-      // keep prior state on transient failure
+    } catch (err) {
+      reportClientError("loadTenantAuthToken", err);
     }
   }
 
@@ -250,7 +267,10 @@ export function App() {
         return;
       }
       setChatText("");
-      await loadChatMessages(token);
+      await loadChatMessages(token, true);
+    } catch (err) {
+      reportClientError("sendChat", err);
+      setNotice("Could not send message.");
     } finally {
       setChatBusy(false);
     }
@@ -259,11 +279,11 @@ export function App() {
   useEffect(() => {
     if (!token || !verified) return;
     void loadChatMessages(token);
-    void loadTelemetry(token);
+    void loadTelemetry(token).catch((err) => reportClientError("loadTelemetry", err));
     void loadTenantAuthToken(token);
     const timer = window.setInterval(() => {
       void loadChatMessages(token);
-      void loadTelemetry(token);
+      void loadTelemetry(token).catch((err) => reportClientError("loadTelemetry", err));
     }, 4000);
     return () => window.clearInterval(timer);
   }, [token, verified]);

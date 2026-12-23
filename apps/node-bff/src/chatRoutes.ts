@@ -5,11 +5,13 @@ import { type TenantRequest } from "./tenantAuth.js";
 import { requireIdentity } from "./identityAuth.js";
 import { inboundQueue } from "./ingressQueue.js";
 import { createPgPool } from "./dbConfig.js";
+import { redactLogText } from "./logRedact.js";
+import { signWebActionSignature } from "./webhookVerify.js";
 
 function asyncRoute(handler: (req: TenantRequest, res: Response) => Promise<unknown>) {
   return (req: Request, res: Response) => {
     Promise.resolve(handler(req as TenantRequest, res)).catch((err) => {
-      console.error("[chat] handler failed", err);
+      console.error("[chat] handler failed", redactLogText(err));
       if (!res.headersSent) {
         res.status(500).json({ ok: false, error: "internal_error" });
       }
@@ -68,7 +70,7 @@ function dispatchWebActionWebhook(payload: WebActionWebhookPayload): void {
   const secret = process.env.WEB_ACTION_WEBHOOK_SECRET?.trim();
   if (!url || !secret) return;
   const body = JSON.stringify(payload);
-  const signature = crypto.createHmac("sha256", secret).update(body).digest("hex");
+  const signature = signWebActionSignature(secret, body);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 2500);
   void fetch(url, {

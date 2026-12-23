@@ -75,6 +75,33 @@ class PgConninfoTests(unittest.TestCase):
         self.assertEqual(target["port"], "55432")
         self.assertEqual(target["dbname"], "sifi_local")
 
+    def test_database_url_env_sslmode_precedence(self):
+        cases = [
+            ({"PGSSLMODE": "disable"}, "disable"),
+            ({"DB_SSLMODE": "no-verify"}, "require"),
+            ({"DB_SSL": "true"}, "require"),
+            ({"DB_SSL": "false"}, "disable"),
+        ]
+        for extra, expected in cases:
+            with self.subTest(extra=extra):
+                env = {"DATABASE_URL": "postgres://u:p@db.render.internal:5432/sifi", **extra}
+                with patch.dict(os.environ, env, clear=True):
+                    conninfo = pg_conninfo()
+                    target = describe_pg_target()
+                self.assertIn(f"sslmode={expected}", conninfo)
+                self.assertEqual(target["sslmode"], expected)
+
+    def test_describe_pg_target_never_leaks_credentials(self):
+        env = {
+            "DATABASE_URL": "postgres://core_user:super_secret@db.render.internal:5432/sifi_prod?sslmode=require",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            target = describe_pg_target()
+        serialized = str(target)
+        self.assertNotIn("super_secret", serialized)
+        self.assertNotIn("core_user", serialized)
+        self.assertEqual(target["host"], "db.render.internal")
+
     def test_fallback_missing_credentials_raises(self):
         env = {"PG_HOST": "pg.local", "POSTGRES_DB": "sifi_local"}
         with patch.dict(os.environ, env, clear=True):

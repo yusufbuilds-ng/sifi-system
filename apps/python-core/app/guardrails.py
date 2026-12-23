@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
@@ -7,6 +8,10 @@ from .db import valid_uuid
 
 SENSITIVE_KEY_RE = re.compile(r"(api[_-]?key|token|secret|password|authorization|cookie)", re.I)
 B64ISH_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/_-]{120,}={0,2}(?![A-Za-z0-9+/=])")
+CREDENTIAL_URL_RE = re.compile(r"\b(?:postgres(?:ql)?|rediss?):\/\/[^\s\"'<>]+", re.I)
+KEY_VALUE_SECRET_RE = re.compile(
+    r"\b(password|passwd|pwd|secret|token|api[_-]?key)\s*=\s*[^\s;,'\"]+", re.I
+)
 
 
 class TenantIsolationError(ValueError):
@@ -53,9 +58,25 @@ def validate_inbound_payload(data: dict[str, Any]) -> dict[str, str]:
 def redact_secrets(text: str, *, limit: int = 4000) -> str:
     if not text:
         return ""
+    for name in (
+        "WEB_ACTION_WEBHOOK_SECRET",
+        "SESSION_SIGNING_SECRET",
+        "CHANNEL_CREDENTIALS_KEY",
+        "TELEGRAM_WEBHOOK_SECRET",
+        "TELEGRAM_BOT_TOKEN",
+        "GROQ_API_KEY",
+        "LLM_API_KEY",
+        "DATABASE_URL",
+        "REDIS_URL",
+    ):
+        value = os.getenv(name, "").strip()
+        if len(value) >= 8:
+            text = text.replace(value, "[REDACTED]")
     redacted = re.sub(r"Bearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]", text, flags=re.I)
+    redacted = CREDENTIAL_URL_RE.sub("[REDACTED_URL]", redacted)
     redacted = re.sub(r"(sk|gsk)_[A-Za-z0-9_\-]{8,}", "[REDACTED_KEY]", redacted)
     redacted = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot[REDACTED]", redacted)
+    redacted = KEY_VALUE_SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", redacted)
     return redacted[:limit]
 
 

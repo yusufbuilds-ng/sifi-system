@@ -18,6 +18,22 @@ export function verifySlackSignature(
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+export function signWebActionSignature(secret: string, rawBody: string | Buffer): string {
+  return crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
+}
+
+export function verifyWebActionSignature(
+  secret: string | undefined,
+  rawBody: string | Buffer,
+  signatureHex: string | undefined
+): boolean {
+  if (!secret || !signatureHex || !/^[0-9a-f]{64}$/i.test(signatureHex)) return false;
+  const computed = signWebActionSignature(secret, rawBody);
+  const a = Buffer.from(computed, "hex");
+  const b = Buffer.from(signatureHex, "hex");
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 export function verifyDiscordSignature(
   publicKeyHex: string | undefined,
   timestampHeader: string | undefined,
