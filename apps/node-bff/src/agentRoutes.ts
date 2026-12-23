@@ -8,7 +8,8 @@ import { createPgPool } from "./dbConfig.js";
 function asyncRoute<T extends Request = TenantRequest>(handler: (req: T, res: Response) => Promise<unknown>) {
   return (req: Request, res: Response) => {
     Promise.resolve(handler(req as T, res)).catch((err) => {
-      console.error("[agent] handler failed", err);
+      const msg = err instanceof Error ? err.message : "unknown_error";
+      console.error("[agent] handler failed", msg);
       if (!res.headersSent) res.status(500).json({ ok: false, error: "internal_error" });
     });
   };
@@ -264,7 +265,11 @@ agentRouter.get("/api/agent/hosts", requireIdentity, asyncRoute(async (req: Iden
 
 agentRouter.post("/api/agent/enroll", async (req: Request, res: Response) => {
   const ip = getClientIp(req);
-  pruneEnrollAttempts();
+  try {
+    pruneEnrollAttempts();
+  } catch {
+    // best-effort pruning; do not block enrollment
+  }
   if (!checkEnrollRateLimit(ip)) {
     return res.status(429).json({ error: "rate_limited", message: "Too many enrollment attempts. Wait a minute and try again." });
   }

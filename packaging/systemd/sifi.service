@@ -1,16 +1,18 @@
 [Unit]
-Description=Sifi Enterprise self-host stack
-Requires=docker.service
-After=docker.service network-online.target
+Description=Sifi Enterprise host agent
+After=network-online.target
+Wants=network-online.target
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
-WorkingDirectory=/opt/sifi
-EnvironmentFile=/etc/sifi/.env
-ExecStart=/usr/bin/docker compose --env-file /etc/sifi/.env -f /opt/sifi/docker-compose.selfhost.yml up -d --remove-orphans
-ExecStop=/usr/bin/docker compose --env-file /etc/sifi/.env -f /opt/sifi/docker-compose.selfhost.yml down
-TimeoutStartSec=300
+Type=simple
+User=sifi
+Group=sifi
+EnvironmentFile=-/etc/sifi/.env
+ExecStart=/usr/local/bin/sifi-agent --credentials /etc/sifi/credentials.json run --heartbeat-seconds 60
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
