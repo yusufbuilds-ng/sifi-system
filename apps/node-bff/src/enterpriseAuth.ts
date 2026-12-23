@@ -114,7 +114,10 @@ enterpriseAuthRouter.post("/api/auth/sso/start", async (req, res) => {
       [sha256Hex(state), domain, sha256Hex(nonce), sha256Hex(verifier)]
     );
 
-    const redirectUri = process.env.SSO_CALLBACK_URL || "http://127.0.0.1:4000/api/auth/sso/callback";
+    const redirectUri = (process.env.SSO_CALLBACK_URL || "").trim();
+    if (!redirectUri) {
+      return res.status(503).json({ ok: false, error: "sso_not_configured" });
+    }
     const authorizeUrl = new URL("/authorize", prov.rows[0].issuer_url);
     authorizeUrl.searchParams.set("response_type", "code");
     authorizeUrl.searchParams.set("client_id", prov.rows[0].client_id);

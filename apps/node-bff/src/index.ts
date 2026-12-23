@@ -5,6 +5,8 @@ if (typeof net.setDefaultAutoSelectFamily === "function") {
   net.setDefaultAutoSelectFamily(false);
 }
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import express from "express";
 import { Queue } from "bullmq";
 import { getRedisConnectionConfig } from "./redisConfig.js";
@@ -24,7 +26,40 @@ import { enterpriseAuthRouter } from "./enterpriseAuth.js";
 import { identityRouter } from "./identityAuth.js";
 import { billingRouter, stripeWebhookRouter } from "./billingRoutes.js";
 
+function requiredEnv(name: string): string {
+  const v = process.env[name];
+  if (typeof v !== "string" || v.trim().length === 0) {
+    throw new Error(`Missing required env: ${name}`);
+  }
+  return v.trim();
+}
+
+function requireAnyEnv(names: string[]): void {
+  if (names.some((name) => typeof process.env[name] === "string" && process.env[name]!.trim().length > 0)) return;
+  throw new Error(`Missing required env: one of ${names.join(", ")}`);
+}
+
+function validateRuntimeEnv(): void {
+  // DB: DATABASE_URL or explicit fallback set
+  if (!(typeof process.env.DATABASE_URL === "string" && process.env.DATABASE_URL.trim())) {
+    requireAnyEnv(["POSTGRES_HOST", "PGHOST"]);
+    requireAnyEnv(["POSTGRES_PORT", "PGPORT"]);
+    requireAnyEnv(["POSTGRES_DB", "PGDATABASE"]);
+    requireAnyEnv(["SIFI_INGRESS_DB_USER", "POSTGRES_USER", "PGUSER"]);
+    requireAnyEnv(["SIFI_INGRESS_DB_PASSWORD", "POSTGRES_PASSWORD", "PGPASSWORD"]);
+  }
+  // Redis: URL or host
+  if (!(typeof process.env.REDIS_URL === "string" && process.env.REDIS_URL.trim())) {
+    requiredEnv("REDIS_HOST");
+  }
+  // Session signing: fail closed before serving auth
+  requireAnyEnv(["SESSION_SIGNING_SECRET", "CHANNEL_CREDENTIALS_KEY"]);
+}
+
+validateRuntimeEnv();
+
 const app = express();
+app.disable("x-powered-by");
 app.use("/webhooks/slack", express.raw({ type: "application/json" }));
 app.use("/webhooks/discord", express.raw({ type: "application/json" }));
 app.use("/webhooks/stripe", express.raw({ type: "application/json" }));
@@ -35,7 +70,7 @@ const connection = getRedisConnectionConfig();
 const inboundWorker = startInboundWorker();
 const outboundWorker = startOutboundWorker();
 const connectorWorker = startConnectorWorker();
-const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET ?? "";
+const webhookSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || "").trim();
 
 function verifyTelegramSecret(headerVal: string | undefined): boolean {
   if (!webhookSecret) return false;
@@ -176,36 +211,93 @@ app.post("/webhooks/telegram", async (req, res) => {
   return res.status(200).json({ queued: true, job_id: payload.job_id });
 });
 
-const port = Number(process.env.PORT || process.env.NODE_PORT || 4000);
+const portRaw = (process.env.PORT || process.env.NODE_PORT || "").trim();
+if (!portRaw) {
+  throw new Error("Missing required env: PORT (or NODE_PORT)");
+}
+const port = Number(portRaw);
+if (!Number.isFinite(port) || port <= 0) {
+  throw new Error("Invalid PORT/NODE_PORT");
+}
 app.use(stripeWebhookRouter);
 app.use(identityRouter);
 app.use(billingRouter);
 app.use(enterpriseAuthRouter);
-  app.use(authRouter);
-  app.use(connectSessionRouter);
-  app.use(slackRouter);
-  app.use(discordRouter);
-  app.use(chatRouter);
-  app.use(connectorRouter);
-  app.use(workspaceRouter);
-  app.use(agentRouter);
-  const server = app.listen(port, () => {
-  console.log(`node-bff listening on :${port}`);
+app.use(authRouter);
+app.use(connectSessionRouter);
+app.use(slackRouter);
+app.use(discordRouter);
+app.use(chatRouter);
+app.use(connectorRouter);
+app.use(workspaceRouter);
+app.use(agentRouter);
+
+app.use("/api", (_req, res) => {
+  res.status(404).json({ ok: false, error: "not_found" });
 });
 
-async function shutdown(signal: string) {
-    console.log(`[node-bff] shutting down (${signal})`);
-    server.close();
-    await Promise.allSettled([
-      outboundWorker.close(),
-      inboundWorker?.close() ?? Promise.resolve(),
-      connectorWorker?.close() ?? Promise.resolve(),
-      inboundQueue.close(),
-      connectorCommandQueue.close(),
-      connectorResultQueue.close(),
-    ]);
-    process.exit(0);
+function resolveWebProtoDist(): string | null {
+  const candidates = [
+    process.env.WEB_PROTO_DIST,
+    path.resolve(__dirname, "../../web-proto/dist"),
+    path.resolve(process.cwd(), "apps/web-proto/dist"),
+    path.resolve(process.cwd(), "../web-proto/dist"),
+    "/app/web-proto/dist",
+  ].filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+  for (const dir of candidates) {
+    const indexPath = path.join(dir, "index.html");
+    if (fs.existsSync(indexPath)) return dir;
   }
+  return null;
+}
+
+const webProtoDist = resolveWebProtoDist();
+if (webProtoDist) {
+  app.use(express.static(webProtoDist, { index: false, maxAge: "1h" }));
+  app.get(/^\/(?!api(?:\/|$)|webhooks(?:\/|$)|health$).*/, (_req, res) => {
+    res.sendFile(path.join(webProtoDist, "index.html"));
+  });
+  console.log(`[node-bff] serving web-proto from ${webProtoDist}`);
+} else {
+  console.warn("[node-bff] web-proto dist not found; API-only mode");
+}
+
+const server = app.listen(port, "0.0.0.0", () => {
+  console.log(`node-bff listening on :${port}`);
+});
+server.requestTimeout = 30_000;
+server.headersTimeout = 35_000;
+server.keepAliveTimeout = 5_000;
+
+let shuttingDown = false;
+async function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[node-bff] shutting down (${signal})`);
+  server.close(() => {
+    // closed
+  });
+  const force = setTimeout(() => process.exit(1), 15_000);
+  force.unref();
+  await Promise.allSettled([
+    outboundWorker.close(),
+    inboundWorker?.close() ?? Promise.resolve(),
+    connectorWorker?.close() ?? Promise.resolve(),
+    inboundQueue.close(),
+    connectorCommandQueue.close(),
+    connectorResultQueue.close(),
+  ]);
+  clearTimeout(force);
+  process.exit(0);
+}
 
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
+
+process.on("unhandledRejection", (err) => {
+  console.error("[node-bff] unhandledRejection", err instanceof Error ? err.message : err);
+});
+process.on("uncaughtException", (err) => {
+  console.error("[node-bff] uncaughtException", err instanceof Error ? err.message : err);
+  void shutdown("uncaughtException");
+});

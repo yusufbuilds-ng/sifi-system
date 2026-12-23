@@ -4,6 +4,12 @@ function hasValue(v: string | undefined): v is string {
   return typeof v === "string" && v.trim().length > 0;
 }
 
+function requireEnv(name: string): string {
+  const v = process.env[name];
+  if (!hasValue(v)) throw new Error(`Missing required env: ${name}`);
+  return v.trim();
+}
+
 function sslFromEnvOrUrl(databaseUrl?: string): PoolConfig["ssl"] {
   const mode = (process.env.PGSSLMODE || process.env.DB_SSLMODE || "").trim().toLowerCase();
   if (mode === "disable" || mode === "false" || process.env.DB_SSL === "false") return undefined;
@@ -51,23 +57,39 @@ export function buildPgPoolConfig(opts: DbPoolOptions = {}): PoolConfig {
     };
   }
 
-  const host = (opts.hostEnv || ["POSTGRES_HOST", "PGHOST"]).map((k) => process.env[k]).find(hasValue) || "postgres";
-  const portRaw = (opts.portEnv || ["POSTGRES_PORT", "PGPORT"]).map((k) => process.env[k]).find(hasValue) || "5432";
-  const port = Number(portRaw);
-  const database = (opts.databaseEnv || ["POSTGRES_DB", "PGDATABASE"]).map((k) => process.env[k]).find(hasValue) || opts.defaultDatabase || "sifi_db";
-  const user = (opts.userEnv || ["SIFI_INGRESS_DB_USER", "POSTGRES_USER", "PGUSER"]).map((k) => process.env[k]).find(hasValue);
-  const password = (opts.passwordEnv || ["SIFI_INGRESS_DB_PASSWORD", "POSTGRES_PASSWORD", "PGPASSWORD"]).map((k) => process.env[k]).find((v) => typeof v === "string");
+  const hostEnv = opts.hostEnv || ["POSTGRES_HOST", "PGHOST"];
+  const portEnv = opts.portEnv || ["POSTGRES_PORT", "PGPORT"];
+  const dbEnv = opts.databaseEnv || ["POSTGRES_DB", "PGDATABASE"];
+  const userEnv = opts.userEnv || ["SIFI_INGRESS_DB_USER", "POSTGRES_USER", "PGUSER"];
+  const passEnv = opts.passwordEnv || ["SIFI_INGRESS_DB_PASSWORD", "POSTGRES_PASSWORD", "PGPASSWORD"];
 
-  if (!user) {
-    throw new Error("Missing DB config: set DATABASE_URL or POSTGRES_USER/SIFI_INGRESS_DB_USER/PGUSER");
+  const host = hostEnv.map((k) => process.env[k]).find(hasValue);
+  const portRaw = portEnv.map((k) => process.env[k]).find(hasValue);
+  const database = dbEnv.map((k) => process.env[k]).find(hasValue);
+  const user = userEnv.map((k) => process.env[k]).find(hasValue);
+  const password = passEnv.map((k) => process.env[k]).find((v) => typeof v === "string" && v.length > 0);
+
+  const missing: string[] = [];
+  if (!host) missing.push(hostEnv[0]);
+  if (!portRaw) missing.push(portEnv[0]);
+  if (!database) missing.push(dbEnv[0]);
+  if (!user) missing.push(userEnv[0]);
+  if (!password) missing.push(passEnv[0]);
+  if (missing.length > 0) {
+    throw new Error(`Missing DB config: set DATABASE_URL or ${missing.join(", ")}`);
+  }
+
+  const port = Number(portRaw);
+  if (!Number.isFinite(port) || port <= 0) {
+    throw new Error(`Invalid DB port in ${portEnv[0]}`);
   }
 
   return {
     host,
-    port: Number.isFinite(port) ? port : 5432,
+    port,
     database,
     user,
-    ...(password !== undefined ? { password } : {}),
+    password,
     max,
   };
 }

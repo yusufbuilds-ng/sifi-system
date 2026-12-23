@@ -26,9 +26,13 @@ export function getRedisConnectionConfig(): RedisConnectionConfig {
       throw new Error("Invalid REDIS_URL protocol (expected redis:// or rediss://)");
     }
     const host = u.hostname;
-    const port = Number(u.port || "6379");
-    if (!host || !Number.isFinite(port) || port <= 0) {
-      throw new Error("Invalid REDIS_URL (missing host/port)");
+    const portRaw = u.port;
+    if (!host || !portRaw) {
+      throw new Error("Invalid REDIS_URL (must include host and explicit port)");
+    }
+    const port = Number(portRaw);
+    if (!Number.isFinite(port) || port <= 0) {
+      throw new Error("Invalid REDIS_URL (invalid port)");
     }
     const username = decodeURIComponent(u.username || "") || undefined;
     const password = decodeURIComponent(u.password || "") || undefined;
@@ -43,9 +47,13 @@ export function getRedisConnectionConfig(): RedisConnectionConfig {
 
   const host = process.env.REDIS_HOST?.trim();
   if (!hasValue(host)) {
-    throw new Error("Missing Redis config: set REDIS_URL or REDIS_HOST (and REDIS_PORT if needed)");
+    throw new Error("Missing required env: REDIS_URL or REDIS_HOST");
   }
-  const port = Number(process.env.REDIS_PORT || "6379");
+  const portRaw = process.env.REDIS_PORT?.trim();
+  if (!hasValue(portRaw)) {
+    throw new Error("Missing required env: REDIS_PORT (or set REDIS_URL)");
+  }
+  const port = Number(portRaw);
   if (!Number.isFinite(port) || port <= 0) {
     throw new Error("Invalid REDIS_PORT");
   }

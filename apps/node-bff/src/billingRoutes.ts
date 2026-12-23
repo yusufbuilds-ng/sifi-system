@@ -37,7 +37,9 @@ class BillingError extends Error {
 }
 
 function appBaseUrl(): string {
-  return envValue("APP_BASE_URL") || "http://127.0.0.1:5173";
+  const v = envValue("APP_BASE_URL");
+  if (!v) throw new Error("Missing required env: APP_BASE_URL");
+  return v;
 }
 
 function priceForPlan(plan: PlanCode): string {
