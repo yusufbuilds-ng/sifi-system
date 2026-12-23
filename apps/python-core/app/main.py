@@ -31,7 +31,7 @@ def _redis_connection_options() -> dict:
         if password:
             options["password"] = password
         if parsed.scheme == "rediss":
-            options["tls"] = True
+            options["ssl"] = True
         return options
 
     host = os.getenv("REDIS_HOST", "redis").strip()
@@ -50,7 +50,7 @@ def _redis_connection_options() -> dict:
     if password and password.strip():
         options["password"] = password
     if os.getenv("REDIS_TLS", "").strip() == "true":
-        options["tls"] = True
+        options["ssl"] = True
     return options
 
 
@@ -238,7 +238,10 @@ async def lifespan(_app: FastAPI):
     global outbound_queue, worker
     outbound_queue = Queue("sifi-outbound", QUEUE_OPTS)
     worker = Worker("sifi-inbound", handle_inbound, QUEUE_OPTS)
-    logger.info("BullMQ worker ready on sifi-inbound")
+    worker.on("error", lambda err: logger.error(
+        "BullMQ worker error: %s", redact_secrets(str(err))[:200]
+    ))
+    logger.info("BullMQ worker ready on sifi-inbound (outbound=sifi-outbound)")
     await asyncio.sleep(0.2)
     try:
         yield

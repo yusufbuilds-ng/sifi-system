@@ -81,8 +81,14 @@ function dispatchWebActionWebhook(payload: WebActionWebhookPayload): void {
     body,
     signal: controller.signal,
   })
-    .catch(() => {
-      console.warn("[chat] web action webhook failed");
+    .then((res) => {
+      if (!res.ok) {
+        console.warn(`[chat] web action webhook failed status=${res.status} reason=non_2xx`);
+      }
+    })
+    .catch((err: unknown) => {
+      const reason = err instanceof Error && err.name === "AbortError" ? "timeout" : "network_error";
+      console.warn(`[chat] web action webhook failed status=0 reason=${reason}`);
     })
     .finally(() => clearTimeout(timer));
 }
@@ -96,21 +102,20 @@ chatRouter.post("/api/chat", requireIdentity, asyncRoute(async (req: TenantReque
     return res.status(400).json({ ok: false, error: "missing_text" });
   }
 
-  const fallbackConnId = process.env.DEFAULT_CHANNEL_CONNECTION_ID?.trim() || "";
-  let channelId = "";
+  const channelId = webChannelId(tenantId);
+  const normalizedTenantId = tenantId.trim().toLowerCase();
   let bindingId: string | null = null;
   let telegramSession: "active" | "relink_required" = "relink_required";
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
-    const tenantConn = await client.query("SELECT id FROM public.channel_connections WHERE tenant_id = $1::uuid AND is_active = true ORDER BY created_at DESC NULLS LAST LIMIT 1", [tenantId]);
-    if (tenantConn.rowCount) {
-      channelId = String(tenantConn.rows[0].id);
-    } else if (fallbackConnId) {
-      const defConn = await client.query("SELECT id FROM public.channel_connections WHERE id = $1::uuid AND tenant_id = $2::uuid AND is_active = true", [fallbackConnId, tenantId]);
-      if (defConn.rowCount) channelId = String(defConn.rows[0].id);
-    }
+    await client.query(
+      `INSERT INTO public.channel_connections (id, tenant_id, channel_type, external_id, encrypted_credentials)
+       VALUES ($1::uuid, $2::uuid, 'web', $3, '')
+       ON CONFLICT (id) DO NOTHING`,
+      [channelId, tenantId, `web:${normalizedTenantId}`]
+    );
     const bindingConn = await client.query(
       "SELECT id, channel_type FROM public.channel_bindings WHERE tenant_id = $1::uuid AND status = 'active' ORDER BY (channel_type = 'telegram') DESC, created_at DESC NULLS LAST LIMIT 1",
       [tenantId]
@@ -123,7 +128,6 @@ chatRouter.post("/api/chat", requireIdentity, asyncRoute(async (req: TenantReque
     }
     await client.query("COMMIT");
   } catch (err) { await client.query("ROLLBACK").catch(() => {}); throw err; } finally { client.release(); }
-  if (!channelId) channelId = webChannelId(tenantId);
 
   const jobId = crypto.randomUUID();
   const externalId = webIdentity(tenantId);
