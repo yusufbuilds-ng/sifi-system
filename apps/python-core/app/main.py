@@ -34,14 +34,16 @@ def _redis_connection_options() -> dict:
             options["ssl"] = True
         return options
 
-    host = os.getenv("REDIS_HOST", "redis").strip()
-    port_raw = os.getenv("REDIS_PORT", "6379").strip()
+    host = os.getenv("REDIS_HOST", "").strip()
+    port_raw = os.getenv("REDIS_PORT", "").strip()
+    if not host or not port_raw:
+        raise ValueError("Missing REDIS_URL (or REDIS_HOST/REDIS_PORT)")
     try:
         port = int(port_raw)
     except ValueError as exc:
         raise ValueError("Invalid REDIS_PORT") from exc
-    if not host or port <= 0:
-        raise ValueError("Invalid REDIS_HOST or REDIS_PORT")
+    if port <= 0:
+        raise ValueError("Invalid REDIS_PORT")
     options = {"host": host, "port": port}
     username = os.getenv("REDIS_USERNAME", "").strip()
     password = os.getenv("REDIS_PASSWORD")
@@ -54,7 +56,8 @@ def _redis_connection_options() -> dict:
     return options
 
 
-QUEUE_OPTS = {"connection": _redis_connection_options()}
+def _queue_opts() -> dict:
+    return {"connection": _redis_connection_options()}
 
 outbound_queue: Queue | None = None
 worker: Worker | None = None
@@ -295,8 +298,13 @@ async def handle_inbound(job, token):
 async def lifespan(_app: FastAPI):
     global outbound_queue, worker
     _warn_if_groq_missing()
-    outbound_queue = Queue("sifi-outbound", QUEUE_OPTS)
-    worker = Worker("sifi-inbound", handle_inbound, QUEUE_OPTS)
+    try:
+        queue_opts = _queue_opts()
+    except Exception as exc:
+        logger.error("BullMQ startup config failed err=%s", redact_secrets(str(exc))[:200])
+        raise
+    outbound_queue = Queue("sifi-outbound", queue_opts)
+    worker = Worker("sifi-inbound", handle_inbound, queue_opts)
     worker.on("error", lambda err: logger.error(
         "BullMQ worker error: %s", redact_secrets(str(err))[:200]
     ))
@@ -305,7 +313,13 @@ async def lifespan(_app: FastAPI):
         _job_log_id(job, getattr(job, "data", {}) or {}),
         redact_secrets(str(err))[:300],
     ))
-    logger.info("BullMQ worker ready on sifi-inbound (outbound=sifi-outbound)")
+    conn = queue_opts["connection"]
+    logger.info(
+        "BullMQ worker ready queue=sifi-inbound outbound=sifi-outbound redis_host=%s redis_port=%s redis_tls=%s",
+        conn.get("host"),
+        conn.get("port"),
+        bool(conn.get("ssl")),
+    )
     await asyncio.sleep(0.2)
     try:
         yield
