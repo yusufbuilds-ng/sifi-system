@@ -52,6 +52,28 @@ class AgentResult:
     loop_reason: str = ""
 
 
+class LLMProviderError(RuntimeError):
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
+
+
+def _llm_error_reason(exc: Exception) -> str:
+    code = getattr(exc, "code", None)
+    if code in (401, 403):
+        return "unauthorized"
+    if code == 429:
+        return "rate_limited"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, TimeoutError):
+        return "timeout"
+    if isinstance(reason, str) and "timed out" in reason.lower():
+        return "timeout"
+    return "upstream_error"
+
+
 def _llm_config() -> tuple[str, str, str, float, int]:
     base_url = (os.getenv("GROQ_BASE_URL") or os.getenv("LLM_BASE_URL") or DEFAULT_GROQ_BASE_URL).rstrip("/")
     model = (os.getenv("GROQ_MODEL") or os.getenv("LLM_MODEL") or DEFAULT_GROQ_MODEL).strip()
@@ -80,7 +102,7 @@ def _tool_schemas(candidates: list[ToolSpec]) -> list[dict[str, Any]]:
 def _call_llm(messages: list[dict[str, Any]], policy: TenantInferencePolicy, ctx: AgentContext, tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     base_url, model, api_key, timeout, max_retries = _llm_config()
     if not api_key:
-        raise RuntimeError("Missing GROQ_API_KEY/LLM_API_KEY")
+        raise LLMProviderError("missing_key", "Missing GROQ_API_KEY/LLM_API_KEY")
     if "api.groq.com" in base_url:
         model = model or DEFAULT_GROQ_MODEL
     payload: dict[str, Any] = {
@@ -132,7 +154,10 @@ def _call_llm(messages: list[dict[str, Any]], policy: TenantInferencePolicy, ctx
             if attempt >= max_retries:
                 break
             time.sleep(min(0.5 * attempt, 1.5))
-    raise RuntimeError(f"LLM request failed: {redact_secrets(str(last_err or 'unknown'))[:200]}")
+    raise LLMProviderError(
+        _llm_error_reason(last_err) if last_err is not None else "upstream_error",
+        f"LLM request failed: {redact_secrets(str(last_err or 'unknown'))[:200]}",
+    )
 
 
 def _validate_tool_args(name: str, args: Any) -> dict[str, Any]:

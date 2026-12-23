@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { WebChatConsole, type SessionMode } from "./WebChatConsole";
 
 type ChannelKey = "telegram" | "slack" | "discord";
 type PlanKey = "starter" | "growth" | "scale";
@@ -44,6 +45,7 @@ function reportClientError(label: string, err: unknown): void {
   const raw = err instanceof Error ? err.message : String(err ?? "");
   const safe = raw
     .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [REDACTED]")
+    .replace(/\bsifi_tok_[A-Za-z0-9_-]+/g, "sifi_tok_[REDACTED]")
     .replace(/\b(?:postgres(?:ql)?|rediss?):\/\/[^\s"'<>]+/gi, "[REDACTED_URL]");
   console.warn(`[web-chat] ${label}: ${safe.slice(0, 300)}`);
 }
@@ -94,9 +96,8 @@ export function App() {
   const [showManualFallback, setShowManualFallback] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [chatMessages, setChatMessages] = useState<Array<{ role: string; content: string; created_at?: string }>>([]);
-  const [chatText, setChatText] = useState("");
-  const [chatBusy, setChatBusy] = useState(false);
+  const [sessionMode, setSessionMode] = useState<SessionMode>("bootstrap");
+  const [opaqueToken, setOpaqueToken] = useState("");
   const [toolRuns, setToolRuns] = useState<Array<{ id: string; tool_name: string; status: string; latency_ms?: number; created_at?: string }>>([]);
   const [memories, setMemories] = useState<Array<{ id: string; memory_key?: string; content: string; created_at?: string }>>([]);
   const [telemetryLoading, setTelemetryLoading] = useState(false);
@@ -108,6 +109,12 @@ export function App() {
 
   const activeCount = useMemo(() => Object.values(connected).filter(Boolean).length, [connected]);
   const controlUrl = useMemo(() => (typeof window !== "undefined" ? window.location.origin : "<CONTROL_URL>"), []);
+  const chatToken = sessionMode === "opaque" ? opaqueToken.trim() : token;
+  const handleChatInvalidIdentity = useCallback(() => {
+    setOpaqueToken("");
+    setSessionMode("bootstrap");
+    setNotice("Opaque session rejected (401 invalid_identity). Switched back to bootstrap session.");
+  }, []);
 
   function clearAuthState() {
     sessionStorage.removeItem(TOKEN_KEY);
@@ -116,13 +123,14 @@ export function App() {
     setIdentity(null);
     setBilling(null);
     setConnector(null);
-    setChatMessages([]);
     setToolRuns([]);
     setMemories([]);
     setTenantAuthToken(null);
     setTenantAuthTokenLoaded(false);
     setRevealedTenantToken(null);
     setConnectSession(null);
+    setOpaqueToken("");
+    setSessionMode("bootstrap");
   }
 
   async function loadPhase2(authToken: string) {
@@ -186,24 +194,6 @@ export function App() {
     }
   }
 
-  async function loadChatMessages(authToken: string, reportErrors = false) {
-    try {
-      const res = await fetch("/api/chat/messages", {
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
-      if (!res.ok) {
-        if (reportErrors) setNotice("Could not load messages.");
-        reportClientError("loadChatMessages http", `status=${res.status}`);
-        return;
-      }
-      const data = await res.json();
-      if (Array.isArray(data.messages)) setChatMessages(data.messages);
-    } catch (err) {
-      reportClientError("loadChatMessages", err);
-      if (reportErrors) setNotice("Could not load messages.");
-    }
-  }
-
   async function loadTenantAuthToken(authToken: string) {
     try {
       const res = await fetch("/api/agent/auth-token", {
@@ -248,41 +238,11 @@ export function App() {
     setTelemetryLoading(false);
   }
 
-  async function sendChat(e: React.FormEvent) {
-    e.preventDefault();
-    if (!token || !verified || !chatText.trim()) return;
-    setChatBusy(true);
-    setNotice(null);
-    try {
-      const res = await fetch("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ text: chatText.trim() }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setNotice(data.error === "web_chat_unavailable"
-          ? "Web chat is unavailable for this tenant."
-          : "Could not send message.");
-        return;
-      }
-      setChatText("");
-      await loadChatMessages(token, true);
-    } catch (err) {
-      reportClientError("sendChat", err);
-      setNotice("Could not send message.");
-    } finally {
-      setChatBusy(false);
-    }
-  }
-
   useEffect(() => {
     if (!token || !verified) return;
-    void loadChatMessages(token);
     void loadTelemetry(token).catch((err) => reportClientError("loadTelemetry", err));
     void loadTenantAuthToken(token);
     const timer = window.setInterval(() => {
-      void loadChatMessages(token);
       void loadTelemetry(token).catch((err) => reportClientError("loadTelemetry", err));
     }, 4000);
     return () => window.clearInterval(timer);
@@ -759,13 +719,14 @@ export function App() {
       setIdentity(null);
       setBilling(null);
       setConnector(null);
-      setChatMessages([]);
       setToolRuns([]);
       setMemories([]);
       setTenantAuthToken(null);
       setTenantAuthTokenLoaded(false);
       setRevealedTenantToken(null);
       setConnectSession(null);
+      setOpaqueToken("");
+      setSessionMode("bootstrap");
       setTab("overview");
       setView("signin");
     } catch {
@@ -1170,35 +1131,15 @@ export function App() {
         )}
 
         {tab === "chat" && (
-          <section className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
-            <div className="border-b border-[#e2e8f0] px-5 py-4">
-              <h3 className="font-display text-sm font-semibold text-slate-900">Operations chat</h3>
-              <p className="mt-1 text-xs text-slate-500">Tenant-scoped messages queued to the Sifi agent and stored in chat history.</p>
-            </div>
-            <div className="p-5">
-              <div className="max-h-[420px] space-y-2 overflow-y-auto rounded-sm border border-slate-200 bg-slate-50 p-3">
-                {chatMessages.length === 0 && (
-                  <div className="px-2 py-8 text-center">
-                    <p className="text-sm font-medium text-slate-700">No messages recorded</p>
-                    <p className="mt-1 text-xs text-slate-500">Send a message to start a tenant-scoped conversation.</p>
-                  </div>
-                )}
-                {chatMessages.map((m, i) => (
-                  <div key={`${m.created_at || i}-${i}`} className="rounded-sm border border-slate-200 bg-white px-3 py-2.5 text-sm">
-                    <div className="mb-1 flex items-center justify-between gap-3">
-                      <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-slate-500">{m.role}</span>
-                      {m.created_at && <span className="font-mono-ui text-[10px] tabular-nums text-slate-400">{new Date(m.created_at).toLocaleString()}</span>}
-                    </div>
-                    <p className="whitespace-pre-wrap text-slate-700">{m.content}</p>
-                  </div>
-                ))}
-              </div>
-              <form onSubmit={(e) => void sendChat(e)} className="mt-3 flex gap-2">
-                <input value={chatText} onChange={(e) => setChatText(e.target.value)} placeholder="Message Sifi" maxLength={4000} className="flex-1 rounded-sm border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900" />
-                <button type="submit" disabled={chatBusy || !chatText.trim()} className="rounded-sm bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">{chatBusy ? "Sending..." : "Send"}</button>
-              </form>
-            </div>
-          </section>
+          <WebChatConsole
+            token={chatToken}
+            sessionMode={sessionMode}
+            onSessionModeChange={setSessionMode}
+            opaqueToken={opaqueToken}
+            onOpaqueTokenChange={setOpaqueToken}
+            onInvalidIdentity={handleChatInvalidIdentity}
+            reportClientError={reportClientError}
+          />
         )}
 
         {tab === "billing" && (

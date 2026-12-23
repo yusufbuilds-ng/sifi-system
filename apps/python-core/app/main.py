@@ -10,7 +10,7 @@ import psycopg
 from bullmq import Queue, Worker
 from fastapi import FastAPI
 
-from .agent import AgentContext, run_agent
+from .agent import AgentContext, LLMProviderError, run_agent
 from .db import describe_pg_target, pg_conninfo, tenant_conn
 from .guardrails import TenantIsolationError, redact_secrets, validate_inbound_payload
 
@@ -60,6 +60,23 @@ outbound_queue: Queue | None = None
 worker: Worker | None = None
 
 LINK_CODE_RE = re.compile(r"\b(SIFI-[A-Z]{2}-\d{6})\b", re.IGNORECASE)
+DEGRADED_NOTICE = (
+    "Your message was persisted to chat history, but the Sifi model provider is "
+    "temporarily unavailable ({reason}). Please retry shortly (job_id: {job_id})."
+)
+
+
+def _groq_api_key_configured() -> bool:
+    return bool((os.getenv("GROQ_API_KEY") or os.getenv("LLM_API_KEY") or "").strip())
+
+
+def _warn_if_groq_missing() -> None:
+    if not _groq_api_key_configured():
+        logger.warning("GROQ_API_KEY_MISSING GROQ_API_KEY/LLM_API_KEY is not configured; inbound turns will persist with a degraded notice")
+
+
+def _degraded_notice(job_id: str, reason: str) -> str:
+    return DEGRADED_NOTICE.format(reason=reason, job_id=str(job_id)[:64])
 
 
 def _job_log_id(job, data: dict) -> str:
@@ -116,12 +133,15 @@ def persist_turn_and_fetch_context(ctx: AgentContext, text: str, limit: int = 6)
     return [{"role": r, "content": c} for r, c in reversed(rows)]
 
 
-def persist_assistant_turn(ctx: AgentContext, reply_text: str) -> None:
-    meta = json.dumps({
+def persist_assistant_turn(ctx: AgentContext, reply_text: str, *, metadata: dict | None = None) -> None:
+    meta_dict = {
         "job_id": ctx.job_id[:64],
         "channel_type": ctx.channel_type[:32],
         "channel_connection_id": ctx.channel_connection_id,
-    })
+    }
+    if metadata:
+        meta_dict.update(metadata)
+    meta = json.dumps(meta_dict)
     with tenant_conn(ctx.tenant_id) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -223,11 +243,31 @@ async def handle_inbound(job, token):
     text = str(data.get("text") or "").strip()[:4000]
     try:
         history = await asyncio.to_thread(persist_turn_and_fetch_context, ctx, text, 6)
+    except TenantIsolationError as exc:
+        logger.warning("Tenant isolation failure job_id=%s err=%s", ctx.job_id, redact_secrets(str(exc))[:200])
+        return {"status": "rejected", "reason": "tenant_isolation"}
+    except Exception as exc:
+        logger.error("Inbound user turn persist failed job_id=%s err=%s", ctx.job_id, redact_secrets(str(exc))[:300])
+        raise
+
+    agent_result = None
+    degraded_reason = None
+    try:
         agent_result = await asyncio.to_thread(run_agent, data, history, context=ctx)
         reply_text = (agent_result.text or "").strip()
         if not reply_text:
             raise RuntimeError("Empty agent reply")
         await asyncio.to_thread(persist_assistant_turn, ctx, reply_text)
+    except LLMProviderError as exc:
+        degraded_reason = exc.reason
+        logger.warning("llm_provider_unavailable job_id=%s reason=%s", ctx.job_id, degraded_reason)
+        reply_text = _degraded_notice(ctx.job_id, degraded_reason)
+        await asyncio.to_thread(
+            persist_assistant_turn,
+            ctx,
+            reply_text,
+            metadata={"status": "degraded", "fallback_reason": degraded_reason, "retryable": True},
+        )
     except TenantIsolationError as exc:
         logger.warning("Tenant isolation failure job_id=%s err=%s", ctx.job_id, redact_secrets(str(exc))[:200])
         return {"status": "rejected", "reason": "tenant_isolation"}
@@ -235,22 +275,26 @@ async def handle_inbound(job, token):
         logger.error("Inbound turn/reply failed job_id=%s err=%s", ctx.job_id, redact_secrets(str(exc))[:300])
         raise
 
-    if "[sifi-core ready" in reply_text:
+    if not degraded_reason and "[sifi-core ready" in reply_text:
         raise RuntimeError("Refusing to enqueue legacy stub reply")
 
     out_payload = _make_outbound_payload(ctx, reply_text)
     try:
         await _enqueue_outbound(out_payload, ctx.job_id)
     except Exception as exc:
+        if degraded_reason:
+            logger.warning("Degraded notice outbound enqueue failed job_id=%s reason=%s err=%s", ctx.job_id, degraded_reason, redact_secrets(str(exc))[:200])
+            return {"status": "degraded", "reason": degraded_reason, "outbound": "failed"}
         logger.error("Outbound enqueue failed job_id=%s err=%s", ctx.job_id, redact_secrets(str(exc))[:300])
         raise
-    logger.info("agent_reply_meta job_id=%s chars=%d tools=%s loop=%s", ctx.job_id, len(reply_text), agent_result.tools_used, agent_result.loop_reason)
-    return {"status": "ok"}
+    logger.info("agent_reply_meta job_id=%s chars=%d tools=%s loop=%s", ctx.job_id, len(reply_text), getattr(agent_result, "tools_used", []), getattr(agent_result, "loop_reason", "degraded"))
+    return {"status": "degraded", "reason": degraded_reason} if degraded_reason else {"status": "ok"}
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global outbound_queue, worker
+    _warn_if_groq_missing()
     outbound_queue = Queue("sifi-outbound", QUEUE_OPTS)
     worker = Worker("sifi-inbound", handle_inbound, QUEUE_OPTS)
     worker.on("error", lambda err: logger.error(
@@ -285,4 +329,4 @@ app = FastAPI(lifespan=lifespan)
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "service": "python-core"}
+    return {"ok": True, "service": "python-core", "groq_configured": _groq_api_key_configured()}

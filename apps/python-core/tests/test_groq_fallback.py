@@ -1,0 +1,176 @@
+import asyncio
+import json
+import os
+import sys
+import types
+import unittest
+import urllib.error
+from unittest.mock import patch
+
+sys.modules["psycopg"] = types.SimpleNamespace(connect=None)
+class _StubQueue:
+    def __init__(self, *args, **kwargs):
+        pass
+
+
+class _StubWorker:
+    def __init__(self, *args, **kwargs):
+        pass
+
+
+sys.modules["bullmq"] = types.SimpleNamespace(Queue=_StubQueue, Worker=_StubWorker)
+class _StubFastAPI:
+    def __init__(self, **kwargs):
+        pass
+
+    def get(self, path):
+        return lambda fn: fn
+
+
+sys.modules["fastapi"] = types.SimpleNamespace(FastAPI=_StubFastAPI)
+sys.path.insert(0, "/home/semilore/sifi/apps/python-core")
+
+from app import main as core_main  # noqa: E402
+from app.agent import AgentContext, LLMProviderError, _call_llm, _llm_config  # noqa: E402
+
+TENANT = "2260b103-0000-0000-0000-000000007fdd"
+CHANNEL = "9062b7f1-5462-552c-b382-16e7a02d74aa"
+JOB_ID = "web-fallback-1"
+RAW_KEY = "gsk_live_should_never_be_logged_987654321"
+
+
+class FakeJob:
+    def __init__(self, data):
+        self.id = data["job_id"]
+        self.data = data
+
+
+def make_payload(text="please help"):
+    return {
+        "job_id": JOB_ID,
+        "tenant_id": TENANT,
+        "channel_type": "web",
+        "channel_connection_id": CHANNEL,
+        "external_user_id": f"web:{TENANT}",
+        "external_chat_id": f"web:{TENANT}",
+        "text": text,
+        "link_code": "",
+    }
+
+
+def make_ctx():
+    return AgentContext.from_payload(make_payload())
+
+
+class GroqConfigAndFallbackTests(unittest.TestCase):
+    def test_llm_config_trims_api_key(self):
+        with patch.dict(os.environ, {"GROQ_API_KEY": f"  {RAW_KEY}  "}, clear=True):
+            self.assertEqual(_llm_config()[2], RAW_KEY)
+        with patch.dict(os.environ, {"LLM_API_KEY": f"  {RAW_KEY}  "}, clear=True):
+            self.assertEqual(_llm_config()[2], RAW_KEY)
+
+    def test_missing_key_raises_structured_llm_provider_error(self):
+        policy = types.SimpleNamespace(max_output_tokens=1024)
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(LLMProviderError) as caught:
+                _call_llm([{"role": "user", "content": "hi"}], policy, make_ctx())
+        self.assertEqual(caught.exception.reason, "missing_key")
+        self.assertNotIn("gsk_live", str(caught.exception))
+
+    def test_http_and_timeout_failures_classify_reason(self):
+        policy = types.SimpleNamespace(max_output_tokens=1024)
+        cases = [
+            (urllib.error.HTTPError("https://api.groq.com", 401, "Unauthorized", {}, None), "unauthorized"),
+            (urllib.error.HTTPError("https://api.groq.com", 429, "Too Many Requests", {}, None), "rate_limited"),
+            (TimeoutError("timed out"), "timeout"),
+        ]
+        with patch.dict(os.environ, {"GROQ_API_KEY": RAW_KEY, "LLM_MAX_RETRIES": "1"}, clear=True):
+            for exc, expected in cases:
+                with patch("urllib.request.urlopen", side_effect=exc):
+                    with self.assertRaises(LLMProviderError) as caught:
+                        _call_llm([{"role": "user", "content": "hi"}], policy, make_ctx())
+                self.assertEqual(caught.exception.reason, expected)
+                self.assertNotIn(RAW_KEY, str(caught.exception))
+
+    def test_startup_warning_when_key_missing_and_health_flag(self):
+        warnings = []
+        with patch.dict(os.environ, {"GROQ_API_KEY": "   "}, clear=True):
+            with patch.object(core_main.logger, "warning", side_effect=warnings.append):
+                core_main._warn_if_groq_missing()
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("GROQ_API_KEY_MISSING", warnings[0])
+            self.assertNotIn(RAW_KEY, warnings[0])
+            health = asyncio.run(core_main.health())
+            self.assertFalse(health["groq_configured"])
+
+        warnings.clear()
+        with patch.dict(os.environ, {"GROQ_API_KEY": RAW_KEY}, clear=True):
+            with patch.object(core_main.logger, "warning", side_effect=warnings.append):
+                core_main._warn_if_groq_missing()
+            self.assertEqual(warnings, [])
+            health = asyncio.run(core_main.health())
+            self.assertTrue(health["groq_configured"])
+            self.assertNotIn(RAW_KEY, json.dumps(health))
+
+    def _run_inbound_with_provider_error(self, reason):
+        payload = make_payload()
+        events = []
+        logs = []
+
+        def fake_claim(ctx, data):
+            events.append(("claim",))
+            return None
+
+        def fake_persist_user(ctx, text, limit):
+            events.append(("persist_user", text, ctx.job_id))
+            return [{"role": "user", "content": text}]
+
+        def fake_run_agent(data, history, *, context):
+            events.append(("run_agent", history))
+            raise LLMProviderError(reason, f"LLM request failed: {reason}")
+
+        def fake_persist_assistant(ctx, text, *, metadata=None):
+            events.append(("persist_assistant", text, metadata))
+
+        async def fake_enqueue(out_payload, source_job_id):
+            events.append(("enqueue", out_payload["text"], source_job_id))
+            return True
+
+        with patch.dict(os.environ, {"GROQ_API_KEY": RAW_KEY}, clear=True), \
+             patch.object(core_main.logger, "warning", side_effect=lambda *a, **kw: logs.append(" ".join(map(str, a)))), \
+             patch.object(core_main.logger, "error", side_effect=lambda *a, **kw: logs.append(" ".join(map(str, a)))), \
+             patch.object(core_main, "claim_binding_from_inbound", side_effect=fake_claim), \
+             patch.object(core_main, "persist_turn_and_fetch_context", side_effect=fake_persist_user), \
+             patch.object(core_main, "run_agent", side_effect=fake_run_agent), \
+             patch.object(core_main, "persist_assistant_turn", side_effect=fake_persist_assistant), \
+             patch.object(core_main, "_enqueue_outbound", side_effect=fake_enqueue):
+            result = asyncio.run(core_main.handle_inbound(FakeJob(payload), None))
+
+        self.assertEqual([e[0] for e in events], ["claim", "persist_user", "run_agent", "persist_assistant", "enqueue"])
+        self.assertEqual(events[1][1], "please help")
+        assistant_text = events[3][1]
+        meta = events[3][2]
+        self.assertIn(JOB_ID, assistant_text)
+        self.assertIn("persisted", assistant_text)
+        self.assertEqual(meta["status"], "degraded")
+        self.assertEqual(meta["fallback_reason"], reason)
+        self.assertTrue(meta["retryable"])
+        self.assertEqual(result, {"status": "degraded", "reason": reason})
+        self.assertEqual(events[4][2], JOB_ID)
+        self.assertTrue(all(RAW_KEY not in line for line in logs))
+
+    def test_missing_key_persists_user_turn_then_degraded_notice(self):
+        self._run_inbound_with_provider_error("missing_key")
+
+    def test_unauthorized_provider_persists_user_turn_then_degraded_notice(self):
+        self._run_inbound_with_provider_error("unauthorized")
+
+    def test_rate_limited_provider_persists_user_turn_then_degraded_notice(self):
+        self._run_inbound_with_provider_error("rate_limited")
+
+    def test_timeout_provider_persists_user_turn_then_degraded_notice(self):
+        self._run_inbound_with_provider_error("timeout")
+
+
+if __name__ == "__main__":
+    unittest.main()
