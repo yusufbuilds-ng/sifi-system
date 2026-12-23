@@ -9,6 +9,7 @@ import crypto from "node:crypto";
 import { Worker, type Job } from "bullmq";
 import { Pool } from "pg";
 import { getRedisConnectionConfig } from "./redisConfig.js";
+import { createPgPool as createPgPoolFromConfig } from "./dbConfig.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -34,16 +35,14 @@ interface ChannelRow {
 }
 
 export function createPgPool(): Pool {
-  if (process.env.DATABASE_URL) {
-    return new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
-  }
-  return new Pool({
-    host: process.env.POSTGRES_HOST || "postgres",
-    port: Number(process.env.POSTGRES_PORT || "5432"),
-    database: process.env.POSTGRES_DB || "sifi",
-    user: process.env.SIFI_INGRESS_DB_USER ?? (() => { throw new Error("Missing SIFI_INGRESS_DB_USER"); })(),
-    password: process.env.SIFI_INGRESS_DB_PASSWORD ?? (() => { throw new Error("Missing POSTGRES_PASSWORD"); })(),
+  return createPgPoolFromConfig({
     max: 5,
+    hostEnv: ["POSTGRES_HOST", "PGHOST"],
+    portEnv: ["POSTGRES_PORT", "PGPORT"],
+    databaseEnv: ["POSTGRES_DB", "PGDATABASE"],
+    userEnv: ["SIFI_INGRESS_DB_USER", "POSTGRES_USER", "PGUSER"],
+    passwordEnv: ["SIFI_INGRESS_DB_PASSWORD", "POSTGRES_PASSWORD", "PGPASSWORD"],
+    defaultDatabase: "sifi",
   });
 }
 

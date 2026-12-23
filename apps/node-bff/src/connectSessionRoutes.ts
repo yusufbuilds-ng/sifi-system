@@ -4,13 +4,21 @@ import { type TenantRequest } from "./tenantAuth.js";
 import { requireIdentity } from "./identityAuth.js";
 import { channelAllowedForPlan, planChannelLimit } from "./planPolicy.js";
 import pg from "pg";
-const pgPool = new pg.Pool({
-  host: process.env.POSTGRES_HOST || process.env.PG_HOST || "postgres",
-  port: Number(process.env.POSTGRES_PORT || process.env.PG_PORT || "5432"),
-  database: process.env.POSTGRES_DB || "sifi_db",
-  user: process.env.SIFI_INGRESS_DB_USER || process.env.POSTGRES_USER,
-  password: process.env.SIFI_INGRESS_DB_PASSWORD || process.env.POSTGRES_PASSWORD,
-});
+import { buildPgPoolConfig } from "./dbConfig.js";
+let _pgPool: pg.Pool | null = null;
+function getPgPool(): pg.Pool {
+  if (_pgPool) return _pgPool;
+  _pgPool = new pg.Pool(buildPgPoolConfig({
+    max: 10,
+    hostEnv: ["POSTGRES_HOST", "PG_HOST", "PGHOST"],
+    portEnv: ["POSTGRES_PORT", "PG_PORT", "PGPORT"],
+    databaseEnv: ["POSTGRES_DB", "PGDATABASE"],
+    userEnv: ["SIFI_INGRESS_DB_USER", "POSTGRES_USER", "PGUSER"],
+    passwordEnv: ["SIFI_INGRESS_DB_PASSWORD", "POSTGRES_PASSWORD", "PGPASSWORD"],
+    defaultDatabase: "sifi_db",
+  }));
+  return _pgPool;
+}
 
 export const connectSessionRouter = Router();
 
@@ -26,7 +34,7 @@ connectSessionRouter.post("/api/connect-sessions", requireIdentity, async (req: 
   const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
   const botUsername = (process.env.TELEGRAM_BOT_USERNAME || "").replace(/^@/, "");
 
-  const client = await pgPool.connect();
+  const client = await getPgPool().connect();
   try {
     await client.query("BEGIN");
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
@@ -95,7 +103,7 @@ connectSessionRouter.post("/api/connect-sessions", requireIdentity, async (req: 
 connectSessionRouter.get("/api/connect-sessions/:id", requireIdentity, async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const sessionId = String(req.params.id || "");
-  const client = await pgPool.connect();
+  const client = await getPgPool().connect();
   try {
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
     const r = await client.query(
@@ -121,7 +129,7 @@ connectSessionRouter.post("/api/connect-sessions/:id/select", requireIdentity, a
     return res.status(400).json({ ok: false, error: "missing_external_chat_id" });
   }
 
-  const client = await pgPool.connect();
+  const client = await getPgPool().connect();
   try {
     await client.query("BEGIN");
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
@@ -219,7 +227,7 @@ connectSessionRouter.post("/api/connect-sessions/:id/discover", requireIdentity,
   const manualChatId = String(req.body?.chat_id || "").trim();
   const botToken = process.env.TELEGRAM_BOT_TOKEN || "";
 
-  const client = await pgPool.connect();
+  const client = await getPgPool().connect();
   try {
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
     const sessRes = await client.query(

@@ -1,21 +1,19 @@
 import crypto from "node:crypto";
 import { Pool } from "pg";
+import { createPgPool } from "./dbConfig.js";
 
 let pool: Pool | null = null;
 
 function getPool(): Pool {
   if (pool) return pool;
-  if (process.env.DATABASE_URL) {
-    pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 3 });
-    return pool;
-  }
-  pool = new Pool({
-    host: process.env.POSTGRES_HOST || "postgres",
-    port: Number(process.env.POSTGRES_PORT || "5432"),
-    database: process.env.POSTGRES_DB || "sifi",
-    user: process.env.SIFI_INGRESS_DB_USER ?? (() => { throw new Error("Missing SIFI_INGRESS_DB_USER"); })(),
-    password: process.env.SIFI_INGRESS_DB_PASSWORD ?? (() => { throw new Error("Missing SIFI_INGRESS_DB_PASSWORD"); })(),
+  pool = createPgPool({
     max: 3,
+    hostEnv: ["POSTGRES_HOST", "PGHOST"],
+    portEnv: ["POSTGRES_PORT", "PGPORT"],
+    databaseEnv: ["POSTGRES_DB", "PGDATABASE"],
+    userEnv: ["SIFI_INGRESS_DB_USER", "POSTGRES_USER", "PGUSER"],
+    passwordEnv: ["SIFI_INGRESS_DB_PASSWORD", "POSTGRES_PASSWORD", "PGPASSWORD"],
+    defaultDatabase: "sifi",
   });
   return pool;
 }

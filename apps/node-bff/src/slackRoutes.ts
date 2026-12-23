@@ -4,6 +4,7 @@ import { type TenantRequest } from "./tenantAuth.js";
 import { verifySlackSignature } from "./webhookVerify.js";
 import { claimEventDedup, extractLinkCode, inboundQueue } from "./ingressQueue.js";
 import { channelAllowedForPlan } from "./planPolicy.js";
+import { createPgPool } from "./dbConfig.js";
 
 function asyncRoute(handler: (req: TenantRequest, res: Response) => Promise<unknown>) {
   return (req: Request, res: Response) => {
@@ -19,13 +20,14 @@ function asyncRoute(handler: (req: TenantRequest, res: Response) => Promise<unkn
 let pool: Pool | null = null;
 function getPool(): Pool {
   if (pool) return pool;
-  pool = new Pool({
-    host: process.env.POSTGRES_HOST || "postgres",
-    port: Number(process.env.POSTGRES_PORT || "5432"),
-    database: process.env.POSTGRES_DB || "sifi_db",
-    user: process.env.SIFI_INGRESS_DB_USER || process.env.POSTGRES_USER,
-    password: process.env.SIFI_INGRESS_DB_PASSWORD || process.env.POSTGRES_PASSWORD,
+  pool = createPgPool({
     max: 4,
+    hostEnv: ["POSTGRES_HOST", "PGHOST"],
+    portEnv: ["POSTGRES_PORT", "PGPORT"],
+    databaseEnv: ["POSTGRES_DB", "PGDATABASE"],
+    userEnv: ["SIFI_INGRESS_DB_USER", "POSTGRES_USER", "PGUSER"],
+    passwordEnv: ["SIFI_INGRESS_DB_PASSWORD", "POSTGRES_PASSWORD", "PGPASSWORD"],
+    defaultDatabase: "sifi_db",
   });
   return pool;
 }
