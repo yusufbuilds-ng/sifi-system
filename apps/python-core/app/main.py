@@ -11,7 +11,7 @@ from bullmq import Queue, Worker
 from fastapi import FastAPI
 
 from .agent import AgentContext, run_agent
-from .db import pg_conninfo, tenant_conn
+from .db import describe_pg_target, pg_conninfo, tenant_conn
 from .guardrails import TenantIsolationError, redact_secrets, validate_inbound_payload
 
 logging.basicConfig(level=logging.INFO)
@@ -73,31 +73,46 @@ def persist_turn_and_fetch_context(ctx: AgentContext, text: str, limit: int = 6)
         "channel_type": ctx.channel_type[:32],
         "channel_connection_id": ctx.channel_connection_id,
     })
-    with tenant_conn(ctx.tenant_id) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO chat_history (
-                    tenant_id, channel_connection_id, external_user_id, role, content, metadata
+    try:
+        with tenant_conn(ctx.tenant_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO chat_history (
+                        tenant_id, channel_connection_id, external_user_id, role, content, metadata
+                    )
+                    VALUES (%s::uuid, %s::uuid, %s, 'user', %s, %s::jsonb)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    (ctx.tenant_id, ctx.channel_connection_id, ctx.external_user_id, text[:4000], meta),
                 )
-                VALUES (%s::uuid, %s::uuid, %s, 'user', %s, %s::jsonb)
-                ON CONFLICT DO NOTHING
-                """,
-                (ctx.tenant_id, ctx.channel_connection_id, ctx.external_user_id, text[:4000], meta),
-            )
-            cur.execute(
-                """
-                SELECT role, content
-                FROM chat_history
-                WHERE tenant_id = %s::uuid
-                  AND channel_connection_id = %s::uuid
-                  AND external_user_id = %s
-                ORDER BY created_at DESC
-                LIMIT %s
-                """,
-                (ctx.tenant_id, ctx.channel_connection_id, ctx.external_user_id, max(1, min(int(limit), 20))),
-            )
-            rows = cur.fetchall()
+                cur.execute(
+                    """
+                    SELECT role, content
+                    FROM chat_history
+                    WHERE tenant_id = %s::uuid
+                      AND channel_connection_id = %s::uuid
+                      AND external_user_id = %s
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                    """,
+                    (ctx.tenant_id, ctx.channel_connection_id, ctx.external_user_id, max(1, min(int(limit), 20))),
+                )
+                rows = cur.fetchall()
+    except Exception as exc:
+        target = describe_pg_target()
+        logger.error(
+            "persist_turn_failed tenant=%s job=%s db_source=%s db_host=%s db_port=%s db_name=%s db_sslmode=%s err=%s",
+            ctx.tenant_id,
+            ctx.job_id,
+            target.get("source", ""),
+            target.get("host", ""),
+            target.get("port", ""),
+            target.get("dbname", ""),
+            target.get("sslmode", ""),
+            redact_secrets(str(exc))[:300],
+        )
+        raise
     return [{"role": r, "content": c} for r, c in reversed(rows)]
 
 
