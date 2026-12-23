@@ -91,8 +91,31 @@ export function App() {
   const [chatBusy, setChatBusy] = useState(false);
   const [toolRuns, setToolRuns] = useState<Array<{ id: string; tool_name: string; status: string; latency_ms?: number; created_at?: string }>>([]);
   const [memories, setMemories] = useState<Array<{ id: string; memory_key?: string; content: string; created_at?: string }>>([]);
+  const [telemetryLoading, setTelemetryLoading] = useState(false);
+  const [telemetryLoaded, setTelemetryLoaded] = useState(false);
+  const [tenantAuthToken, setTenantAuthToken] = useState<{ status: "active" | "none"; token_prefix: string | null; token_masked: string | null; created_at: string | null } | null>(null);
+  const [tenantAuthTokenLoaded, setTenantAuthTokenLoaded] = useState(false);
+  const [revealedTenantToken, setRevealedTenantToken] = useState<string | null>(null);
+  const [tokenBusy, setTokenBusy] = useState(false);
 
   const activeCount = useMemo(() => Object.values(connected).filter(Boolean).length, [connected]);
+  const controlUrl = useMemo(() => (typeof window !== "undefined" ? window.location.origin : "<CONTROL_URL>"), []);
+
+  function clearAuthState() {
+    sessionStorage.removeItem(TOKEN_KEY);
+    setToken("");
+    setVerified(false);
+    setIdentity(null);
+    setBilling(null);
+    setConnector(null);
+    setChatMessages([]);
+    setToolRuns([]);
+    setMemories([]);
+    setTenantAuthToken(null);
+    setTenantAuthTokenLoaded(false);
+    setRevealedTenantToken(null);
+    setConnectSession(null);
+  }
 
   async function loadPhase2(authToken: string) {
     const headers = { Authorization: `Bearer ${authToken}` };
@@ -101,18 +124,23 @@ export function App() {
       fetch("/api/billing/status", { headers }),
       fetch("/api/connectors/policy", { headers }),
     ]);
-    if (meResult.status === "fulfilled" && meResult.value.ok) {
-      const data = await meResult.value.json();
-      setIdentity(data);
+    if (meResult.status === "fulfilled") {
+      if (meResult.value.status === 401 || meResult.value.status === 403) {
+        throw new Error("session_invalid");
+      }
+      if (meResult.value.ok) {
+        const data = await meResult.value.json().catch(() => null);
+        if (data?.ok && data?.tenant_id && data?.identity) setIdentity(data);
+      }
     }
     if (billingResult.status === "fulfilled" && billingResult.value.ok) {
-      const data = await billingResult.value.json();
+      const data = await billingResult.value.json().catch(() => ({}));
       setBilling(data);
       if (data.plan_code in PLANS) setPlan(data.plan_code);
       if (typeof data.max_channels === "number") setMaxChannels(data.max_channels);
     }
     if (connectorResult.status === "fulfilled" && connectorResult.value.ok) {
-      const data = await connectorResult.value.json();
+      const data = await connectorResult.value.json().catch(() => ({}));
       setConnector(data);
     }
   }
@@ -122,12 +150,16 @@ export function App() {
       headers: { Authorization: `Bearer ${authToken}` },
     });
     if (!res.ok) {
-      sessionStorage.removeItem(TOKEN_KEY);
-      setToken("");
-      setVerified(false);
+      clearAuthState();
+      if (res.status !== 401 && res.status !== 403) setNotice("Session could not be verified. Please sign in again.");
       return;
     }
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!data?.ok || typeof data?.tenant_id !== "string") {
+      clearAuthState();
+      setNotice("Session could not be verified. Please sign in again.");
+      return;
+    }
     if (data.subscription?.plan_code in PLANS) {
       setPlan(data.subscription.plan_code);
       setMaxChannels(data.subscription.max_channels);
@@ -138,7 +170,12 @@ export function App() {
       discord: Boolean(data.connected?.discord),
     });
     setVerified(true);
-    await loadPhase2(authToken);
+    try {
+      await loadPhase2(authToken);
+    } catch {
+      clearAuthState();
+      setNotice("Session expired. Please sign in again.");
+    }
   }
 
   async function loadChatMessages(authToken: string) {
@@ -150,7 +187,33 @@ export function App() {
     if (Array.isArray(data.messages)) setChatMessages(data.messages);
   }
 
+  async function loadTenantAuthToken(authToken: string) {
+    try {
+      const res = await fetch("/api/agent/auth-token", {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (!data || data.ok !== true) return;
+      const prefix = typeof data.token_prefix === "string" && data.token_prefix ? data.token_prefix : null;
+      const masked = typeof data.token_masked === "string" && data.token_masked
+        ? data.token_masked
+        : prefix ? `${prefix}••••••••` : null;
+      setTenantAuthToken({
+        status: data.status === "active" && prefix ? "active" : "none",
+        token_prefix: prefix,
+        token_masked: masked,
+        created_at: typeof data.created_at === "string" ? data.created_at : null,
+      });
+      setTenantAuthTokenLoaded(true);
+    } catch {
+      // keep prior state on transient failure
+    }
+  }
+
   async function loadTelemetry(authToken: string) {
+    setTelemetryLoading((prev) => prev && !telemetryLoaded ? prev : prev);
+    if (!telemetryLoaded) setTelemetryLoading(true);
     const headers = { Authorization: `Bearer ${authToken}` };
     const [runsRes, memRes] = await Promise.allSettled([
       fetch("/api/telemetry/tool-runs?limit=20", { headers }),
@@ -164,6 +227,8 @@ export function App() {
       const data = await memRes.value.json().catch(() => ({}));
       if (Array.isArray(data.memories)) setMemories(data.memories);
     }
+    setTelemetryLoaded(true);
+    setTelemetryLoading(false);
   }
 
   async function sendChat(e: React.FormEvent) {
@@ -195,6 +260,7 @@ export function App() {
     if (!token || !verified) return;
     void loadChatMessages(token);
     void loadTelemetry(token);
+    void loadTenantAuthToken(token);
     const timer = window.setInterval(() => {
       void loadChatMessages(token);
       void loadTelemetry(token);
@@ -223,19 +289,14 @@ export function App() {
   }, []);
 
   async function discoverDomain() {
-    setNotice(null);
     if (!workEmail.includes("@")) return;
     const res = await fetch("/api/auth/sso/discover", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email: workEmail.trim() }),
     });
-    if (!res.ok) {
-      const msg = data?.error === "invalid_credentials" ? "Invalid email or password." : data?.error === "registration_unavailable" ? "Registration unavailable for this workspace." : data?.error === "sso_required" ? "Single sign-on is required for this account." : data?.error === "rate_limited" ? "Too many attempts. Try again later." : "Sign-in could not be completed.";
-        setNotice(msg);
-      return;
-    }
-    const data = await res.json();
+    if (!res.ok) { setSsoReady(false); return; }
+    const data = await res.json().catch(() => ({}));
     setSsoReady(Boolean(data.sso_enabled));
   }
 
@@ -277,21 +338,31 @@ export function App() {
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.token) {
+      const tokenValue = typeof data?.token === "string" ? data.token : "";
+      const tenantId = typeof data?.tenant_id === "string" ? data.tenant_id : "";
+      if (!res.ok || !tokenValue || !tenantId) {
+        sessionStorage.removeItem(TOKEN_KEY);
+        setToken("");
+        setVerified(false);
+        setIdentity(null);
         const err = String(data?.error || "");
-        const msg = err === "invalid_credentials" ? "Invalid email or password."
-          : err === "registration_unavailable" ? (view === "register"
-              ? "Account could not be created. Use a different email or sign in."
-              : "Registration is unavailable for this account.")
-          : err === "invalid_request" ? "Check your email and password (minimum 10 characters)."
-          : err === "sso_required" ? "Single sign-on is required for this account."
-          : err === "rate_limited" ? "Too many attempts. Try again later."
-          : (view === "register" ? "Account could not be created." : "Sign-in could not be completed.");
+        const msg = err === "rate_limited" ? "Too many attempts. Try again later."
+          : "Sign-in could not be completed.";
         setNotice(msg);
         return;
       }
-      sessionStorage.setItem(TOKEN_KEY, data.token);
-      setToken(data.token);
+      sessionStorage.setItem(TOKEN_KEY, tokenValue);
+      setToken(tokenValue);
+      setVerified(false);
+      try {
+        await loadWorkspace(tokenValue);
+      } catch {
+        sessionStorage.removeItem(TOKEN_KEY);
+        setToken("");
+        setVerified(false);
+        setIdentity(null);
+        setNotice("Sign-in could not be verified. Please try again.");
+      }
     } finally {
       setBusy(false);
     }
@@ -313,7 +384,15 @@ export function App() {
         body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.token) {
+      const tokenValue = typeof data?.token === "string" ? data.token : "";
+      const tenantId = typeof data?.tenant_id === "string" ? data.tenant_id : "";
+      const user = data?.user && typeof data.user === "object" ? (data.user as Record<string, unknown>) : null;
+      const registrationComplete = view !== "register" || (tenantId.length > 0 && !!user && typeof user.email === "string");
+      if (!res.ok || !tokenValue || !tenantId || !registrationComplete) {
+        sessionStorage.removeItem(TOKEN_KEY);
+        setToken("");
+        setVerified(false);
+        setIdentity(null);
         const err = String(data?.error || "");
         const msg = err === "invalid_credentials" ? "Invalid email or password."
           : err === "registration_unavailable" ? (view === "register"
@@ -326,9 +405,19 @@ export function App() {
         setNotice(msg);
         return;
       }
-      sessionStorage.setItem(TOKEN_KEY, data.token);
-      setToken(data.token);
+      sessionStorage.setItem(TOKEN_KEY, tokenValue);
+      setToken(tokenValue);
+      setVerified(false);
       setPassword("");
+      try {
+        await loadWorkspace(tokenValue);
+      } catch {
+        sessionStorage.removeItem(TOKEN_KEY);
+        setToken("");
+        setVerified(false);
+        setIdentity(null);
+        setNotice("Account was created, but session verification failed. Please sign in again.");
+      }
     } finally {
       setBusy(false);
     }
@@ -486,6 +575,48 @@ export function App() {
     }
   }
 
+  async function regenerateTenantAuthToken() {
+    if (!token) return;
+    setTokenBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/agent/auth-token/regenerate", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok || typeof data?.token !== "string") {
+        setNotice("Could not regenerate tenant auth token.");
+        return;
+      }
+      const prefix = typeof data.token_prefix === "string" && data.token_prefix ? data.token_prefix : data.token.slice(0, 13);
+      const masked = typeof data.token_masked === "string" && data.token_masked
+        ? data.token_masked
+        : `${prefix}••••••••`;
+      setRevealedTenantToken(data.token);
+      setTenantAuthToken({
+        status: "active",
+        token_prefix: prefix,
+        token_masked: masked,
+        created_at: typeof data.created_at === "string" ? data.created_at : null,
+      });
+      setTenantAuthTokenLoaded(true);
+      setNotice("Tenant auth token regenerated. Previous token was revoked.");
+    } finally {
+      setTokenBusy(false);
+    }
+  }
+
+  async function copyText(value: string, label: string) {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("clipboard_unavailable");
+      await navigator.clipboard.writeText(value);
+      setNotice(`${label} copied.`);
+    } catch {
+      setNotice(`Could not copy ${label.toLowerCase()}.`);
+    }
+  }
+
   if (!token || !verified) {
     return (
       <div className="min-h-screen bg-slate-50 px-4 font-['Inter',sans-serif] text-slate-900">
@@ -556,45 +687,119 @@ export function App() {
       </div>
     );
   }
+  const displayEmail = identity?.identity?.email || workEmail || "Authenticated user";
+  const displayRole = identity?.identity?.role || "Unavailable";
+  const tenantLabel = identity?.tenant_id ? `${identity.tenant_id.slice(0, 8)}…${identity.tenant_id.slice(-4)}` : "Tenant scope";
+  const nav = [
+    { key: "overview" as const, label: "Overview", icon: (<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>) },
+    { key: "channels" as const, label: "Channels", icon: (<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>) },
+    { key: "chat" as const, label: "Chat", icon: (<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>) },
+    { key: "billing" as const, label: "Billing", icon: (<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/></svg>) },
+  ];
+  async function signOut() {
+    setBusy(true);
+    setNotice(null);
+    const authToken = token;
+    try {
+      if (authToken) {
+        const res = await fetch("/api/auth/logout", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          const err = typeof data?.error === "string" ? data.error : "logout_failed";
+          setNotice(`Sign out failed (${err}). Please try again.`);
+          return;
+        }
+      }
+      sessionStorage.removeItem(TOKEN_KEY);
+      setToken("");
+      setVerified(false);
+      setIdentity(null);
+      setBilling(null);
+      setConnector(null);
+      setChatMessages([]);
+      setToolRuns([]);
+      setMemories([]);
+      setTenantAuthToken(null);
+      setTenantAuthTokenLoaded(false);
+      setRevealedTenantToken(null);
+      setConnectSession(null);
+      setTab("overview");
+      setView("signin");
+    } catch {
+      setNotice("Sign out failed due to a network error. Please try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  const healthOk = verified;
+  const viewTitle = tab.charAt(0).toUpperCase() + tab.slice(1);
+
   return (
-    <div className="min-h-screen bg-slate-50 font-['Inter',sans-serif] text-slate-900">
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-5xl items-center justify-between px-6 py-4">
-          <div className="flex items-center gap-6">
-            <span className="font-['Plus_Jakarta_Sans',sans-serif] text-lg font-bold">Sifi</span>
-            <nav className="flex gap-1 text-sm">
-              {(["overview", "channels", "chat", "billing"] as const).map((t) => (
-                <button
-                  key={t}
-                  onClick={() => setTab(t)}
-                  className={`rounded-md px-3 py-1.5 font-medium capitalize ${
-                    tab === t ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-100"
-                  }`}
-                >
-                  {t}
-                </button>
-              ))}
-            </nav>
+    <div className="min-h-screen bg-[#f8fafc] font-['Inter',sans-serif] text-slate-900">
+      <div className="flex min-h-screen">
+        <aside className="fixed inset-y-0 left-0 z-20 flex w-[240px] flex-col border-r border-[#e2e8f0] bg-white">
+          <div className="px-5 py-5">
+            <p className="font-display text-[20px] font-semibold tracking-tight text-slate-900">Sifi</p>
+            <p className="mt-1 text-[11px] tracking-wide text-slate-500">Intelligence workspace</p>
+            <p className="mt-2 font-mono-ui text-[10px] text-slate-400 truncate" title={identity?.tenant_id || ""}>{tenantLabel}</p>
           </div>
-          <div className="flex items-center gap-3">
-            <span className="rounded-sm border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-700">
-              {PLANS[plan].name} · {activeCount}/{maxChannels} channels
-            </span>
-            <button
-              onClick={() => {
-                sessionStorage.removeItem(TOKEN_KEY);
-                setToken("");
-                setVerified(false);
-              }}
-              className="text-xs text-slate-600"
-            >
-              Sign out
+          <nav className="flex-1 space-y-1 px-3 py-2">
+            {nav.map((item) => {
+              const active = tab === item.key;
+              return (
+                <button key={item.key} onClick={() => setTab(item.key)} className={`group relative flex w-full items-center gap-3 rounded-md px-3 py-2 text-sm ${active ? "bg-slate-100 font-medium text-slate-900" : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"}`}>
+                  {active && <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full bg-slate-900" />}
+                  <span className={active ? "text-slate-900" : "text-slate-500 group-hover:text-slate-700"}>{item.icon}</span>
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+          <div className="border-t border-[#e2e8f0] p-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-8 w-8 items-center justify-center rounded-full border border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-700">
+                {(displayEmail[0] || "U").toUpperCase()}
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-xs font-medium text-slate-900">{displayEmail}</p>
+                <p className="truncate text-[11px] text-slate-500 capitalize">{displayRole}</p>
+              </div>
+            </div>
+            <button onClick={() => void signOut()} disabled={busy} className="mt-3 flex w-full items-center justify-center rounded-sm border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60">
+              {busy ? "Signing out..." : "Sign out"}
             </button>
           </div>
-        </div>
-      </header>
+        </aside>
 
-      <main className="mx-auto max-w-5xl space-y-6 px-6 py-8">
+        <div className="ml-[240px] flex min-w-0 flex-1 flex-col">
+          <header className="sticky top-0 z-10 flex h-14 items-center justify-between border-b border-[#e2e8f0] bg-white px-6">
+            <div className="flex items-center gap-2 text-sm">
+              <span className="text-slate-500">Workspace</span>
+              <span className="text-slate-300">/</span>
+              <span className="font-medium text-slate-900">{viewTitle}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center rounded-sm border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700">
+                <span className="font-mono-ui tabular-nums">{PLANS[plan].name}</span>
+                <span className="mx-1.5 text-slate-300">•</span>
+                <span className="capitalize">{billing?.status || "unknown"}</span>
+              </span>
+              <span className="inline-flex items-center rounded-sm border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700">
+                <span className="font-mono-ui tabular-nums">{activeCount} / {maxChannels}</span>
+                <span className="ml-1.5 text-slate-500">active</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5 rounded-sm border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700">
+                <span className={`h-1.5 w-1.5 rounded-full ${healthOk ? "bg-emerald-500" : "bg-slate-300"}`} />
+                {healthOk ? "Session active" : "Session check"}
+              </span>
+            </div>
+          </header>
+
+          <main className="flex-1 px-6 py-6">
+            <div className="mx-auto max-w-[1400px] space-y-6">
         {notice && (
           <div className="rounded-sm border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-slate-800" role="alert">
             <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-amber-800">Action required</p>
@@ -683,182 +888,315 @@ export function App() {
 
         {tab === "overview" && (
           <div className="space-y-6">
-            <section className="grid gap-4 sm:grid-cols-4">
-              <div className="rounded-md border border-slate-300 bg-white p-5 ">
-                <p className="text-xs uppercase tracking-[0.08em] text-slate-500">Plan</p>
-                <p className="mt-2 text-2xl font-semibold tabular-nums text-slate-900">{PLANS[plan].name}</p>
-                <p className="mt-1 text-xs text-slate-500">{billing?.status || "Status unavailable"}</p>
+            <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+              {[
+                { label: "Plan", value: PLANS[plan].name, sub: (billing?.status || "Status unavailable"), icon: "plan" },
+                { label: "Active channels", value: `${activeCount} / ${maxChannels}`, sub: "Tenant channel quota", icon: "channels" },
+                { label: "Connected scopes", value: connector ? String(connector.scopes.length) : "--", sub: connector ? `${connector.plan_code} plan policy` : "Policy unavailable", icon: "scopes" },
+                { label: "Session role", value: (identity?.identity?.role || "Unavailable"), sub: identity?.identity?.provider || (authMode === "password" ? "password" : "session"), icon: "role" },
+              ].map((k) => (
+                <div key={k.label} className="rounded-sm border border-[#e2e8f0] bg-white p-4 shadow-xs">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-slate-500">{k.label}</p>
+                      <p className="mt-2 font-display text-2xl font-semibold tabular-nums text-slate-900">{k.value}</p>
+                      <p className="mt-1 text-xs text-slate-500 capitalize">{k.sub}</p>
+                    </div>
+                    <div className="flex h-8 w-8 items-center justify-center rounded-sm border border-slate-200 bg-slate-50 text-slate-600">
+                      {k.icon === "plan" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>}
+                      {k.icon === "channels" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M4 6h16M4 12h16M4 18h10"/></svg>}
+                      {k.icon === "scopes" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><circle cx="12" cy="12" r="3"/><path d="M3 12h3m12 0h3M12 3v3m0 12v3"/></svg>}
+                      {k.icon === "role" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M20 21a8 8 0 0 0-16 0"/><circle cx="12" cy="7" r="4"/></svg>}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </section>
+
+            <section className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
+              <div className="flex items-center justify-between border-b border-[#e2e8f0] px-5 py-4">
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-slate-900">Channel matrix</h3>
+                  <p className="mt-1 text-xs text-slate-500">Tenant-scoped channel posture and transport state.</p>
+                </div>
+                <button onClick={() => setTab("channels")} className="rounded-sm border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50">Manage channels</button>
               </div>
-              <div className="rounded-md border border-slate-300 bg-white p-5 ">
-                <p className="text-xs uppercase tracking-[0.08em] text-slate-500">Channels</p>
-                <p className="mt-2 text-2xl font-semibold tabular-nums text-slate-900">{activeCount} / {maxChannels}</p>
-              </div>
-              <div className="rounded-md border border-slate-300 bg-white p-5 ">
-                <p className="text-xs uppercase tracking-[0.08em] text-slate-500">Connectors</p>
-                <p className="mt-2 text-2xl font-semibold tabular-nums text-slate-900">{connector ? connector.scopes.length : "--"}</p>
-                <p className="mt-1 text-xs text-slate-500">{connector ? `${connector.plan_code} plan scopes` : "Readiness unavailable"}</p>
-              </div>
-              <div className="rounded-md border border-slate-300 bg-white p-5 ">
-                <p className="text-xs uppercase tracking-[0.08em] text-slate-500">Identity</p>
-                <p className="mt-2 text-lg font-semibold capitalize text-slate-900">{identity?.identity?.provider || authMode}</p>
-                <p className="mt-1 text-xs text-slate-500">{identity?.identity?.role || "Role unavailable"}</p>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[720px] text-left text-sm">
+                  <thead className="bg-slate-50 text-[11px] uppercase tracking-[0.06em] text-slate-500">
+                    <tr>
+                      <th className="px-5 py-3 font-medium">Channel</th>
+                      <th className="px-5 py-3 font-medium">Transport / Auth</th>
+                      <th className="px-5 py-3 font-medium">Status</th>
+                      <th className="px-5 py-3 font-medium text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {[
+                      { name: "Web", mode: "Session token (BFF verified)", status: "active" as const },
+                      { name: "Telegram", mode: "Webhook secret + tenant binding", status: connected.telegram ? "active" as const : "disconnected" as const },
+                      { name: "Slack", mode: "Signed request + tenant binding", status: connected.slack ? "active" as const : "disconnected" as const },
+                      { name: "Discord", mode: "Signature verify + tenant binding", status: connected.discord ? "active" as const : "disconnected" as const },
+                    ].map((row) => (
+                      <tr key={row.name} className="text-slate-700">
+                        <td className="px-5 py-3">
+                          <div className="flex items-center gap-3">
+                            <span className="flex h-8 w-8 items-center justify-center rounded-sm border border-slate-200 bg-slate-50 text-slate-600">
+                              {row.name === "Web" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>}
+                              {row.name === "Telegram" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>}
+                              {row.name === "Slack" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M14 6a2 2 0 1 1 4 0v6a2 2 0 1 1-4 0zM4 14a2 2 0 1 1 0-4h6a2 2 0 1 1 0 4z"/><path d="M10 18a2 2 0 1 1-4 0v-6a2 2 0 1 1 4 0zM20 10a2 2 0 1 1 0 4h-6a2 2 0 1 1 0-4z"/></svg>}
+                              {row.name === "Discord" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M8 9h.01M16 9h.01"/><path d="M7 16s1.5 2 5 2 5-2 5-2"/><path d="M15 5 17 7l3-1 1 10-4 3-2-2H9l-2 2-4-3L4 6l3 1 2-2z"/></svg>}
+                            </span>
+                            <span className="font-medium text-slate-900">{row.name}</span>
+                          </div>
+                        </td>
+                        <td className="px-5 py-3 text-slate-600">{row.mode}</td>
+                        <td className="px-5 py-3">
+                          <span className={`inline-flex items-center gap-1.5 rounded-sm px-2 py-1 text-[11px] font-medium ${row.status === "active" ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-600"}`}>
+                            <span className={`h-1.5 w-1.5 rounded-full ${row.status === "active" ? "bg-emerald-500" : "bg-slate-400"}`} />
+                            {row.status === "active" ? "Active" : "Disconnected"}
+                          </span>
+                        </td>
+                        <td className="px-5 py-3 text-right">
+                          <button onClick={() => setTab("channels")} className="rounded-sm border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50">Manage</button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </section>
 
-            <div className="rounded-sm border border-slate-200 bg-white p-5">
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <h3 className="text-sm font-semibold tracking-wide text-slate-900">Channel status</h3>
-                  <p className="mt-1 text-xs text-slate-500">Tenant-scoped channel posture.</p>
+            <section className="grid gap-6 xl:grid-cols-2">
+              <div className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
+                <div className="border-b border-[#e2e8f0] px-5 py-4">
+                  <h3 className="font-display text-sm font-semibold text-slate-900">Tool runs</h3>
+                  <p className="mt-1 text-xs text-slate-500">Recent tenant-scoped tool executions.</p>
                 </div>
-                <p className="text-[11px] tabular-nums text-slate-500">{activeCount}/{maxChannels} active</p>
+                <div className="max-h-[340px] overflow-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="sticky top-0 bg-slate-50 text-[11px] uppercase tracking-[0.06em] text-slate-500">
+                      <tr><th className="px-5 py-3 font-medium">Tool</th><th className="px-5 py-3 font-medium">Status</th><th className="px-5 py-3 font-medium">Timestamp</th></tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {telemetryLoading && !telemetryLoaded ? (
+                        <tr><td colSpan={3} className="px-5 py-10 text-center text-sm text-slate-500">Loading telemetry...</td></tr>
+                      ) : toolRuns.length === 0 ? (
+                        <tr><td colSpan={3} className="px-5 py-10">
+                          <div className="flex flex-col items-center text-center">
+                            <div className="flex h-9 w-9 items-center justify-center rounded-sm border border-slate-200 bg-slate-50 text-slate-500"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg></div>
+                            <p className="mt-3 text-sm font-medium text-slate-700">No executions in current tenant scope</p>
+                            <p className="mt-1 text-xs text-slate-500">Tool activity will appear here when runs are recorded.</p>
+                          </div>
+                        </td></tr>
+                      ) : toolRuns.map((r) => (
+                        <tr key={r.id} className="text-slate-700">
+                          <td className="px-5 py-3 font-mono-ui text-[11px] text-slate-800">{r.tool_name}</td>
+                          <td className="px-5 py-3"><span className={`inline-flex rounded-sm px-2 py-0.5 text-[11px] font-medium ${r.status === "success" ? "bg-emerald-50 text-emerald-700" : r.status === "failed" ? "bg-rose-50 text-rose-700" : "bg-slate-100 text-slate-600"}`}>{r.status}</span></td>
+                          <td className="px-5 py-3 font-mono-ui text-[11px] tabular-nums text-slate-500">{r.created_at ? new Date(r.created_at).toLocaleString() : "—"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
-              <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-                {([
-                  ["Web", "Session-authenticated", true],
-                  ["Telegram", connected.telegram ? "Connected" : "Not connected", connected.telegram],
-                  ["Slack", connected.slack ? "Connected" : "Not connected", connected.slack],
-                  ["Discord", connected.discord ? "Connected" : "Not connected", connected.discord],
-                ] as const).map(([name, status, ok]) => (
-                  <div key={name} className="rounded-sm border border-slate-200 bg-slate-50 px-3 py-3">
-                    <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-slate-500">{name}</p>
-                    <p className={`mt-2 text-sm font-medium ${ok ? "text-slate-900" : "text-slate-600"}`}>{status}</p>
-                  </div>
-                ))}
-              </div>
-            </div>
 
-            <div className="grid gap-6 lg:grid-cols-2">
-              <div className="rounded-sm border border-slate-200 bg-white p-5">
-                <h3 className="text-sm font-semibold tracking-wide text-slate-900">Tool runs</h3>
-                <p className="mt-1 text-xs text-slate-500">Recent tenant-scoped tool executions (read-only).</p>
-                <div className="mt-4 max-h-72 overflow-y-auto rounded-sm border border-slate-200">
-                  {toolRuns.length === 0 ? <p className="p-4 text-sm text-slate-500">No tool runs recorded.</p> : (
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-slate-50 text-slate-500"><tr><th className="px-3 py-2 font-medium">Tool</th><th className="px-3 py-2 font-medium">Status</th><th className="px-3 py-2 font-medium">Latency</th></tr></thead>
-                      <tbody>{toolRuns.map((r) => <tr key={r.id} className="border-t border-slate-100"><td className="px-3 py-2 font-mono text-slate-700">{r.tool_name}</td><td className="px-3 py-2 text-slate-700">{r.status}</td><td className="px-3 py-2 tabular-nums text-slate-500">{r.latency_ms ?? "—"} ms</td></tr>)}</tbody>
-                    </table>
-                  )}
+              <div className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
+                <div className="border-b border-[#e2e8f0] px-5 py-4">
+                  <h3 className="font-display text-sm font-semibold text-slate-900">Memory records</h3>
+                  <p className="mt-1 text-xs text-slate-500">Recent tenant-scoped memory entries.</p>
+                </div>
+                <div className="max-h-[340px] overflow-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="sticky top-0 bg-slate-50 text-[11px] uppercase tracking-[0.06em] text-slate-500">
+                      <tr><th className="px-5 py-3 font-medium">Key / Scope</th><th className="px-5 py-3 font-medium">Updated</th></tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {telemetryLoading && !telemetryLoaded ? (
+                        <tr><td colSpan={2} className="px-5 py-10 text-center text-sm text-slate-500">Loading telemetry...</td></tr>
+                      ) : memories.length === 0 ? (
+                        <tr><td colSpan={2} className="px-5 py-10">
+                          <div className="flex flex-col items-center text-center">
+                            <div className="flex h-9 w-9 items-center justify-center rounded-sm border border-slate-200 bg-slate-50 text-slate-500"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><ellipse cx="12" cy="5" rx="8" ry="2"/><path d="M4 5v7c0 1.1 3.6 2 8 2s8-.9 8-2V5"/><path d="M4 12v7c0 1.1 3.6 2 8 2s8-.9 8-2v-7"/></svg></div>
+                            <p className="mt-3 text-sm font-medium text-slate-700">No memory records in current tenant scope</p>
+                            <p className="mt-1 text-xs text-slate-500">Persisted context will appear here when available.</p>
+                          </div>
+                        </td></tr>
+                      ) : memories.map((m) => (
+                        <tr key={m.id} className="text-slate-700 align-top">
+                          <td className="px-5 py-3">
+                            <p className="font-mono-ui text-[11px] text-slate-800">{m.memory_key || "memory"}</p>
+                            <p className="mt-1 line-clamp-2 text-xs text-slate-500">{m.content}</p>
+                          </td>
+                          <td className="px-5 py-3 whitespace-nowrap font-mono-ui text-[11px] tabular-nums text-slate-500">{m.created_at ? new Date(m.created_at).toLocaleString() : "—"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               </div>
-              <div className="rounded-sm border border-slate-200 bg-white p-5">
-                <h3 className="text-sm font-semibold tracking-wide text-slate-900">Memory records</h3>
-                <p className="mt-1 text-xs text-slate-500">Recent tenant-scoped memory entries (read-only).</p>
-                <div className="mt-4 max-h-72 space-y-2 overflow-y-auto">
-                  {memories.length === 0 ? <p className="text-sm text-slate-500">No memory records.</p> : memories.map((m) => (
-                    <div key={m.id} className="rounded-sm border border-slate-200 bg-slate-50 p-3">
-                      <p className="text-[11px] font-medium uppercase tracking-wide text-slate-500">{m.memory_key || "memory"}</p>
-                      <p className="mt-1 whitespace-pre-wrap break-words text-xs text-slate-700">{m.content}</p>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
+            </section>
           </div>
         )}
 
         {tab === "channels" && (
-          <section className="grid gap-4 md:grid-cols-3">
-            {(["telegram", "slack", "discord"] as ChannelKey[]).map((key) => (
-              <div key={key} className="rounded-sm border border-slate-200 bg-white p-5">
-                <h2 className="font-semibold capitalize">{key}</h2>
-                <p className="mt-1 text-xs text-slate-500">
-                  {PLANS[CHANNEL_FLOOR[key]].name}+ required · {connector?.commands.length ?? "--"} connector actions
-                </p>
-                <button
-                  onClick={() => void toggleChannel(key)}
-                  className="mt-4 w-full rounded-sm bg-slate-900 px-4 py-2 text-sm font-medium text-white"
-                >
-                  {connected[key] ? "Disconnect" : "Connect"}
+          <div className="space-y-6">
+            <section className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
+              <div className="flex flex-col gap-3 border-b border-[#e2e8f0] px-5 py-4 sm:flex-row sm:items-start sm:justify-between">
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-slate-900">Tenant Auth Token</h3>
+                  <p className="mt-1 text-xs text-slate-500">Use this token to enroll servers. Regenerating revokes the previous token immediately; already-enrolled servers keep their own host credentials.</p>
+                </div>
+                <button onClick={() => void regenerateTenantAuthToken()} disabled={tokenBusy} className="rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50">
+                  {tokenBusy ? "Regenerating..." : "Regenerate token"}
                 </button>
               </div>
-            ))}
-          </section>
+              <div className="space-y-4 px-5 py-4">
+                <div className="grid gap-4 sm:grid-cols-3">
+                  <div>
+                    <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-500">Status</p>
+                    <p className="mt-1 text-sm text-slate-900">{!tenantAuthTokenLoaded ? "Loading..." : tenantAuthToken?.status === "active" ? "Active" : "No active token"}</p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-500">Token prefix</p>
+                    <p className="mt-1 font-mono-ui text-sm text-slate-900">{tenantAuthToken?.token_masked || tenantAuthToken?.token_prefix || "—"}</p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-500">Created</p>
+                    <p className="mt-1 text-sm text-slate-900">{tenantAuthToken?.created_at ? new Date(tenantAuthToken.created_at).toLocaleString() : "—"}</p>
+                  </div>
+                </div>
+
+                {revealedTenantToken && (
+                  <div className="rounded-sm border border-amber-200 bg-amber-50 p-3">
+                    <p className="text-xs font-medium text-amber-900">New token (shown once)</p>
+                    <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <code className="block flex-1 overflow-x-auto rounded-sm border border-amber-200 bg-white px-3 py-2 font-mono-ui text-xs text-slate-900">{revealedTenantToken}</code>
+                      <button onClick={() => void copyText(revealedTenantToken, "Token")} className="rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Copy</button>
+                    </div>
+                    <p className="mt-2 text-xs text-amber-800">Shown once. Previous token is immediately revoked. Already-enrolled servers remain connected.</p>
+                  </div>
+                )}
+
+                <div>
+                  <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-500">Enroll command</p>
+                  <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
+                    <code className="block flex-1 overflow-x-auto rounded-sm border border-slate-200 bg-slate-50 px-3 py-2 font-mono-ui text-xs text-slate-800">
+                      {`sudo sifi enroll --server ${controlUrl} --token ${revealedTenantToken || "<TENANT_AUTH_TOKEN>"}`}
+                    </code>
+                    <button onClick={() => void copyText(`sudo sifi enroll --server ${controlUrl} --token ${revealedTenantToken || "<TENANT_AUTH_TOKEN>"}`, "Enroll command")} className="rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Copy</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
+              <div className="border-b border-[#e2e8f0] px-5 py-4">
+                <h3 className="font-display text-sm font-semibold text-slate-900">Channel management</h3>
+                <p className="mt-1 text-xs text-slate-500">Connect or revoke tenant-scoped channel bindings. Limits are enforced server-side.</p>
+              </div>
+              <div className="divide-y divide-slate-100">
+                {(["telegram", "slack", "discord"] as ChannelKey[]).map((key) => {
+                  const isConnected = connected[key];
+                  const floor = PLANS[CHANNEL_FLOOR[key]].name;
+                  return (
+                    <div key={key} className="flex flex-col gap-4 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="flex items-start gap-3">
+                        <span className="mt-0.5 flex h-9 w-9 items-center justify-center rounded-sm border border-slate-200 bg-slate-50 text-slate-600">
+                          {key === "telegram" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>}
+                          {key === "slack" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M14 6a2 2 0 1 1 4 0v6a2 2 0 1 1-4 0zM4 14a2 2 0 1 1 0-4h6a2 2 0 1 1 0 4z"/><path d="M10 18a2 2 0 1 1-4 0v-6a2 2 0 1 1 4 0zM20 10a2 2 0 1 1 0 4h-6a2 2 0 1 1 0-4z"/></svg>}
+                          {key === "discord" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M8 9h.01M16 9h.01"/><path d="M7 16s1.5 2 5 2 5-2 5-2"/><path d="M15 5 17 7l3-1 1 10-4 3-2-2H9l-2 2-4-3L4 6l3 1 2-2z"/></svg>}
+                        </span>
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <p className="text-sm font-medium capitalize text-slate-900">{key}</p>
+                            <span className={`inline-flex items-center gap-1.5 rounded-sm px-2 py-0.5 text-[11px] font-medium ${isConnected ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-600"}`}>
+                              <span className={`h-1.5 w-1.5 rounded-full ${isConnected ? "bg-emerald-500" : "bg-slate-400"}`} />
+                              {isConnected ? "Active" : "Disconnected"}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-xs text-slate-500">{floor}+ plan required · server-verified binding flow</p>
+                        </div>
+                      </div>
+                      <button onClick={() => void toggleChannel(key)} className={`rounded-sm px-4 py-2 text-xs font-medium ${isConnected ? "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50" : "bg-slate-900 text-white hover:bg-slate-800"}`}>
+                        {isConnected ? "Disconnect" : "Connect"}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          </div>
         )}
 
         {tab === "chat" && (
-          <section className="rounded-sm border border-slate-200 bg-white p-5">
-            <h2 className="font-semibold">Web chat</h2>
-            <p className="mt-1 text-xs text-slate-500">
-              Messages are queued to the Sifi agent and stored in tenant-scoped history.
-            </p>
-            <div className="mt-4 max-h-72 space-y-2 overflow-y-auto rounded-sm border border-slate-200 bg-slate-50 p-3">
-              {chatMessages.length === 0 && (
-                <p className="text-xs text-slate-500">No messages recorded.</p>
-              )}
-              {chatMessages.map((m, i) => (
-                <div key={`${m.created_at || i}-${i}`} className="rounded-sm bg-white px-3 py-2 text-sm">
-                  <span className="mr-2 text-xs font-semibold uppercase text-slate-500">{m.role}</span>
-                  <span className="whitespace-pre-wrap">{m.content}</span>
-                </div>
-              ))}
+          <section className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
+            <div className="border-b border-[#e2e8f0] px-5 py-4">
+              <h3 className="font-display text-sm font-semibold text-slate-900">Operations chat</h3>
+              <p className="mt-1 text-xs text-slate-500">Tenant-scoped messages queued to the Sifi agent and stored in chat history.</p>
             </div>
-            <form onSubmit={(e) => void sendChat(e)} className="mt-3 flex gap-2">
-              <input
-                value={chatText}
-                onChange={(e) => setChatText(e.target.value)}
-                placeholder="Message Sifi"
-                maxLength={4000}
-                className="flex-1 rounded-sm border border-slate-300 px-3 py-2 text-sm"
-              />
-              <button
-                type="submit"
-                disabled={chatBusy || !chatText.trim()}
-                className="rounded-sm bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
-              >
-                {chatBusy ? "Sending..." : "Send"}
-              </button>
-            </form>
+            <div className="p-5">
+              <div className="max-h-[420px] space-y-2 overflow-y-auto rounded-sm border border-slate-200 bg-slate-50 p-3">
+                {chatMessages.length === 0 && (
+                  <div className="px-2 py-8 text-center">
+                    <p className="text-sm font-medium text-slate-700">No messages recorded</p>
+                    <p className="mt-1 text-xs text-slate-500">Send a message to start a tenant-scoped conversation.</p>
+                  </div>
+                )}
+                {chatMessages.map((m, i) => (
+                  <div key={`${m.created_at || i}-${i}`} className="rounded-sm border border-slate-200 bg-white px-3 py-2.5 text-sm">
+                    <div className="mb-1 flex items-center justify-between gap-3">
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-slate-500">{m.role}</span>
+                      {m.created_at && <span className="font-mono-ui text-[10px] tabular-nums text-slate-400">{new Date(m.created_at).toLocaleString()}</span>}
+                    </div>
+                    <p className="whitespace-pre-wrap text-slate-700">{m.content}</p>
+                  </div>
+                ))}
+              </div>
+              <form onSubmit={(e) => void sendChat(e)} className="mt-3 flex gap-2">
+                <input value={chatText} onChange={(e) => setChatText(e.target.value)} placeholder="Message Sifi" maxLength={4000} className="flex-1 rounded-sm border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900" />
+                <button type="submit" disabled={chatBusy || !chatText.trim()} className="rounded-sm bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">{chatBusy ? "Sending..." : "Send"}</button>
+              </form>
+            </div>
           </section>
         )}
 
         {tab === "billing" && (
           <section className="space-y-4">
-            <div className="rounded-sm border border-slate-200 bg-white p-5">
-              <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="rounded-sm border border-[#e2e8f0] bg-white p-5 shadow-xs">
+              <div className="flex flex-wrap items-start justify-between gap-4">
                 <div>
-                  <p className="text-xs uppercase text-slate-500">Subscription</p>
-                  <p className="mt-1 text-lg font-semibold">
-                    {PLANS[plan].name} · {billing?.status || "unknown"}
-                  </p>
-                  <p className="mt-1 text-xs text-slate-600">
-                    {billing?.customer_ready
-                      ? "Billing account ready."
-                      : "No billing account has been created for this workspace."}
-                  </p>
+                  <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-slate-500">Subscription</p>
+                  <p className="mt-2 font-display text-xl font-semibold text-slate-900">{PLANS[plan].name} <span className="text-slate-300">·</span> <span className="capitalize text-slate-700">{billing?.status || "unknown"}</span></p>
+                  <p className="mt-1 text-xs text-slate-500">{billing?.customer_ready ? "Billing account is provisioned for this tenant." : "No billing account has been created for this workspace."}</p>
                 </div>
-                <button
-                  onClick={() => void openBillingPortal()}
-                  disabled={busy || !billing?.customer_ready}
-                  className="rounded-sm border border-slate-300 px-4 py-2 text-sm font-medium text-slate-900 disabled:opacity-50"
-                >
-                  Manage Billing
-                </button>
+                <button onClick={() => void openBillingPortal()} disabled={busy || !billing?.customer_ready} className="rounded-sm border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50">Manage billing</button>
               </div>
             </div>
             <div className="grid gap-4 md:grid-cols-3">
-              {(Object.keys(PLANS) as PlanKey[]).map((k) => (
-                <div key={k} className="rounded-sm border border-slate-200 bg-white p-5">
-                  <h2 className="font-semibold">{PLANS[k].name}</h2>
-                  <p className="mt-1 text-2xl font-bold">{PLANS[k].price}</p>
-                  <p className="mt-1 text-sm text-slate-600">{PLANS[k].summary}</p>
-                  <button
-                    onClick={() => void (authMode === "dev" ? selectPlan(k) : startCheckout(k))}
-                    disabled={busy || plan === k}
-                    className="mt-4 w-full rounded-sm bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
-                  >
-                    {plan === k
-                      ? "Current Plan"
-                      : authMode === "dev"
-                        ? "Dev Plan Override"
-                        : "Checkout"}
-                  </button>
-                </div>
-              ))}
+              {(Object.keys(PLANS) as PlanKey[]).map((k) => {
+                const current = plan === k;
+                return (
+                  <div key={k} className={`rounded-sm border bg-white p-5 shadow-xs ${current ? "border-slate-400" : "border-[#e2e8f0]"}`}>
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <p className="font-display text-sm font-semibold text-slate-900">{PLANS[k].name}</p>
+                        <p className="mt-1 text-xs text-slate-500">{PLANS[k].summary}</p>
+                      </div>
+                      {current && <span className="rounded-sm bg-slate-100 px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.06em] text-slate-700">Current</span>}
+                    </div>
+                    <p className="mt-4 font-display text-2xl font-semibold tabular-nums text-slate-900">{PLANS[k].price}</p>
+                    <button onClick={() => void (authMode === "dev" ? selectPlan(k) : startCheckout(k))} disabled={busy || current} className="mt-4 w-full rounded-sm bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">{current ? "Current plan" : authMode === "dev" ? "Apply plan" : "Checkout"}</button>
+                  </div>
+                );
+              })}
             </div>
           </section>
         )}
-      </main>
+            </div>
+          </main>
+        </div>
+      </div>
     </div>
   );
 }

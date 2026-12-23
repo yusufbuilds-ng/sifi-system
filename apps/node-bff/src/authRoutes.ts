@@ -71,20 +71,32 @@ authRouter.post("/api/auth/register", async (req, res) => {
     const passwordHash = hashPassword(password);
 
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+    // Persist tenant row when tenants table exists (some deployments rely on it); ignore if schema differs.
+    await client.query(
+      `INSERT INTO public.tenants (id, name, plan, status)
+       VALUES ($1::uuid, $2, $3, 'active')
+       ON CONFLICT (id) DO NOTHING`,
+      [tenantId, email.split("@")[0].slice(0, 64) || "workspace", safePlan === "starter" ? "starter" : "pro"]
+    ).catch(() => undefined);
     await client.query(
       `INSERT INTO public.tenant_subscriptions (tenant_id, plan_code, status, max_channels)
        VALUES ($1::uuid, $2, 'trialing', $3)`,
       [tenantId, safePlan, maxChannels]
     );
-    await client.query(
+    const userRes = await client.query<{ id: string; email: string; role: string }>(
       `INSERT INTO public.tenant_users (tenant_id, email, password_hash, role)
-       VALUES ($1::uuid, $2, $3, 'owner')`,
+       VALUES ($1::uuid, $2, $3, 'owner')
+       RETURNING id, email, role`,
       [tenantId, email, passwordHash]
     );
     await client.query("COMMIT");
 
+    const user = userRes.rows[0];
+    if (!user) {
+      return res.status(500).json({ ok: false, error: "registration_unavailable" });
+    }
     const token = signTenantSession(tenantId);
-    return res.status(201).json({ ok: true, token, tenant_id: tenantId });
+    return res.status(201).json({ ok: true, token, tenant_id: tenantId, user: { id: user.id, email: user.email, role: user.role } });
   } catch {
     await client.query("ROLLBACK").catch(() => {});
     return res.status(400).json({ ok: false, error: "registration_unavailable" });
@@ -119,4 +131,10 @@ authRouter.post("/api/auth/login", async (req, res) => {
   } finally {
     client.release();
   }
+});
+
+authRouter.post("/api/auth/logout", async (_req, res) => {
+  // Session tokens are stateless signed bearer tokens (no server-side session store).
+  // Client must discard token; this endpoint makes logout explicit and auditable.
+  return res.json({ ok: true, revoked: false, stateless: true });
 });
