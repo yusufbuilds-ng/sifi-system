@@ -8,6 +8,7 @@ dns.setDefaultResultOrder("ipv4first");
 import crypto from "node:crypto";
 import { Worker, type Job } from "bullmq";
 import { Pool } from "pg";
+import { getRedisConnectionConfig } from "./redisConfig.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -236,8 +237,7 @@ async function sendDiscordInteractionFollowup(
 }
 
 export function startOutboundWorker(): Worker<OutboundJobData> {
-  const host = process.env.REDIS_HOST ?? (() => { throw new Error("Missing REDIS_HOST"); })();
-  const port = Number(process.env.REDIS_PORT || "6379");
+  const connection = getRedisConnectionConfig();
   const telegramDeliveryEnabled = process.env.TELEGRAM_DELIVERY_ENABLED === "true";
   const slackDeliveryEnabled = process.env.SLACK_DELIVERY_ENABLED === "true";
   const discordDeliveryEnabled = process.env.DISCORD_DELIVERY_ENABLED === "true";
@@ -303,7 +303,7 @@ export function startOutboundWorker(): Worker<OutboundJobData> {
       return { delivered: true, mode: channelType };
     },
     {
-      connection: { host, port },
+      connection,
       concurrency: 2,
       removeOnComplete: { count: 500 },
       removeOnFail: { count: 1000 },

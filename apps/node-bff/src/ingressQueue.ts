@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
-import net from "node:net";
 import { Queue, Worker } from "bullmq";
 import { Pool } from "pg";
+import { getRedisConnectionConfig, redisCommand as redisCmdShared } from "./redisConfig.js";
 
 export type Provider = "slack" | "discord" | "telegram" | "web";
 
@@ -22,41 +22,14 @@ export function extractLinkCode(text: string): string | null {
   return m ? m[1].toUpperCase() : null;
 }
 
-const REDIS_HOST = process.env.REDIS_HOST ?? (() => { throw new Error("Missing REDIS_HOST"); })();
-const REDIS_PORT = Number(process.env.REDIS_PORT || 6379);
-
-export const redisConnection = { host: REDIS_HOST, port: REDIS_PORT };
+export const redisConnection = getRedisConnectionConfig();
 export const inboundQueue = new Queue<InboundEventJob>("sifi-inbound", {
   connection: redisConnection,
 });
 
-function redisCmd(parts: string[]): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const socket = net.createConnection({ host: REDIS_HOST, port: REDIS_PORT });
-    const payload =
-      `*${parts.length}\r\n` +
-      parts.map((p) => `$${Buffer.byteLength(p)}\r\n${p}\r\n`).join("");
-    let buf = "";
-    socket.setTimeout(1500);
-    socket.on("connect", () => socket.write(payload));
-    socket.on("data", (chunk) => {
-      buf += chunk.toString("utf8");
-      if (buf.includes("\r\n")) {
-        socket.end();
-        resolve(buf.trim());
-      }
-    });
-    socket.on("timeout", () => {
-      socket.destroy();
-      reject(new Error("redis_timeout"));
-    });
-    socket.on("error", reject);
-  });
-}
-
 export async function claimEventDedup(provider: Provider, eventId: string): Promise<boolean> {
   const digest = crypto.createHash("sha256").update(`${provider}:${eventId}`).digest("hex");
-  const res = await redisCmd(["SET", `sifi:evt:${digest}`, "1", "NX", "EX", "86400"]);
+  const res = await redisCmdShared(["SET", `sifi:evt:${digest}`, "1", "NX", "EX", "86400"]);
   return res.startsWith("+OK");
 }
 

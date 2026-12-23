@@ -7,6 +7,7 @@ if (typeof net.setDefaultAutoSelectFamily === "function") {
 import crypto from "node:crypto";
 import express from "express";
 import { Queue } from "bullmq";
+import { getRedisConnectionConfig } from "./redisConfig.js";
 import { startOutboundWorker } from "./outboundWorker.js";
 import { claimEventDedup, extractLinkCode, inboundQueue, startInboundWorker } from "./ingressQueue.js";
 import { connectSessionRouter } from "./connectSessionRoutes.js";
@@ -17,6 +18,7 @@ import { discordRouter } from "./discordRoutes.js";
 import { connectorCommandQueue, connectorResultQueue, startConnectorWorker } from "./connectorQueue.js";
 import { resolveTelegramTenantId } from "./tenantResolver.js";
 import { workspaceRouter } from "./workspaceRoutes.js";
+import { agentRouter } from "./agentRoutes.js";
 import { authRouter } from "./authRoutes.js";
 import { enterpriseAuthRouter } from "./enterpriseAuth.js";
 import { identityRouter } from "./identityAuth.js";
@@ -28,10 +30,7 @@ app.use("/webhooks/discord", express.raw({ type: "application/json" }));
 app.use("/webhooks/stripe", express.raw({ type: "application/json" }));
 app.use(express.json({ limit: "256kb" }));
 
-const connection = {
-  host: process.env.REDIS_HOST ?? (() => { throw new Error("Missing REDIS_HOST"); })(),
-  port: Number(process.env.REDIS_PORT || 6379),
-};
+const connection = getRedisConnectionConfig();
 
 const inboundWorker = startInboundWorker();
 const outboundWorker = startOutboundWorker();
@@ -177,7 +176,7 @@ app.post("/webhooks/telegram", async (req, res) => {
   return res.status(200).json({ queued: true, job_id: payload.job_id });
 });
 
-const port = Number(process.env.NODE_PORT || 4000);
+const port = Number(process.env.PORT || process.env.NODE_PORT || 4000);
 app.use(stripeWebhookRouter);
 app.use(identityRouter);
 app.use(billingRouter);
@@ -189,6 +188,7 @@ app.use(enterpriseAuthRouter);
   app.use(chatRouter);
   app.use(connectorRouter);
   app.use(workspaceRouter);
+  app.use(agentRouter);
   const server = app.listen(port, () => {
   console.log(`node-bff listening on :${port}`);
 });

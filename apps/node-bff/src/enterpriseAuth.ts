@@ -1,11 +1,8 @@
 import crypto from "node:crypto";
-import net from "node:net";
 import { Router, type Request, type Response } from "express";
 import { Pool } from "pg";
 import { signTenantSession } from "./tenantAuth.js";
-
-const REDIS_HOST = process.env.REDIS_HOST || "redis";
-const REDIS_PORT = Number(process.env.REDIS_PORT || "6379");
+import { redisCommand } from "./redisConfig.js";
 
 let pool: Pool | null = null;
 function getPool(): Pool {
@@ -33,29 +30,6 @@ function clientIp(req: Request): string {
   return candidate.replace(/^::ffff:/, "");
 }
 
-function redisCommand(parts: string[]): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const socket = net.createConnection({ host: REDIS_HOST, port: REDIS_PORT });
-    const payload =
-      `*${parts.length}\r\n` +
-      parts.map((p) => `$${Buffer.byteLength(p)}\r\n${p}\r\n`).join("");
-    let buf = "";
-    socket.setTimeout(1500);
-    socket.on("connect", () => socket.write(payload));
-    socket.on("data", (chunk) => {
-      buf += chunk.toString("utf8");
-      if (buf.includes("\r\n")) {
-        socket.end();
-        resolve(buf.trim());
-      }
-    });
-    socket.on("timeout", () => {
-      socket.destroy();
-      reject(new Error("redis_timeout"));
-    });
-    socket.on("error", reject);
-  });
-}
 
 async function isThrottled(bucket: string, limit: number, windowSec: number): Promise<boolean> {
   const key = `sifi:rl:${sha256Hex(bucket)}`;
