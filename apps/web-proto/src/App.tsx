@@ -378,11 +378,22 @@ export function App() {
         view === "register"
           ? { email: workEmail.trim(), password, plan_code: registerPlan }
           : { email: workEmail.trim(), password };
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+      let res: Response;
+      try {
+        res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+      } catch (err) {
+        sessionStorage.removeItem(TOKEN_KEY);
+        setToken("");
+        setVerified(false);
+        setIdentity(null);
+        const msg = err instanceof Error ? err.message : "network_error";
+        setNotice(`Could not reach the API (${endpoint}). ${msg}. Check that node-bff is running on 127.0.0.1:4000 and the Vite proxy is active.`);
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       const tokenValue = typeof data?.token === "string" ? data.token : "";
       const tenantId = typeof data?.tenant_id === "string" ? data.tenant_id : "";
@@ -394,14 +405,23 @@ export function App() {
         setVerified(false);
         setIdentity(null);
         const err = String(data?.error || "");
-        const msg = err === "invalid_credentials" ? "Invalid email or password."
-          : err === "registration_unavailable" ? (view === "register"
-              ? "Account could not be created. Use a different email or sign in."
-              : "Registration is unavailable for this account.")
+        const serverMsg = typeof data?.message === "string" && data.message ? data.message : "";
+        const msg = serverMsg
+          ? serverMsg
+          : err === "invalid_credentials" ? "Invalid email or password."
+          : err === "registration_unavailable" ? "Account could not be created. Use a different email or sign in."
+          : err === "registration_conflict" ? "Account creation conflicted with existing data. Please try again."
+          : err === "registration_schema_error" ? "Registration failed because the server database schema is incomplete/mismatched."
+          : err === "registration_permission_error" ? "Registration failed due to a server database permission/RLS error."
+          : err === "registration_db_auth_error" ? "Registration failed due to server database configuration/authentication."
+          : err === "registration_db_unavailable" ? "Registration failed because the database is unreachable."
+          : err === "registration_failed" ? "Account could not be created due to a server error."
           : err === "invalid_request" ? "Check your email and password (minimum 10 characters)."
           : err === "sso_required" ? "Single sign-on is required for this account."
           : err === "rate_limited" ? "Too many attempts. Try again later."
-          : (view === "register" ? "Account could not be created." : "Sign-in could not be completed.");
+          : (view === "register"
+              ? `Account could not be created (${res.status}${err ? `: ${err}` : ""}).`
+              : `Sign-in could not be completed (${res.status}${err ? `: ${err}` : ""}).`);
         setNotice(msg);
         return;
       }
