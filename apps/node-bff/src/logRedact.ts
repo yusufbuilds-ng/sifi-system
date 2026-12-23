@@ -26,6 +26,8 @@ export function redactLogText(value: unknown): string {
     .replace(/\b(?:postgres(?:ql)?|rediss?):\/\/[^\s"'<>]+/gi, "[REDACTED_URL]")
     .replace(/\b(bot)\d+:[A-Za-z0-9_-]+/g, "$1[REDACTED]")
     .replace(/\b(?:sk|gsk)_[A-Za-z0-9_\-]{8,}/g, "[REDACTED_KEY]")
+    .replace(/\bsifi_(?:tok|enroll|host)_[A-Za-z0-9_-]+/g, "[REDACTED_TOKEN]")
+    .replace(/\b(sha256|token_hash|hash)\s*[:=]\s*[a-f0-9]{64}/gi, "$1=[REDACTED_HASH]")
     .replace(/\b(password|passwd|pwd|secret|token|api[_-]?key)\s*=\s*[^\s;,'"]+/gi, "$1=[REDACTED]");
 
   return text;
