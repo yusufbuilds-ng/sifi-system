@@ -4,6 +4,7 @@ import logging
 import os
 import re
 from contextlib import asynccontextmanager
+from urllib.parse import unquote, urlparse
 
 import psycopg
 from bullmq import Queue, Worker
@@ -16,9 +17,44 @@ from .guardrails import TenantIsolationError, redact_secrets, validate_inbound_p
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("sifi.python_core")
 
-REDIS_HOST = os.getenv("REDIS_HOST", "redis")
-REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
-QUEUE_OPTS = {"connection": {"host": REDIS_HOST, "port": REDIS_PORT}}
+def _redis_connection_options() -> dict:
+    url_raw = os.getenv("REDIS_URL", "").strip()
+    if url_raw:
+        parsed = urlparse(url_raw)
+        if parsed.scheme not in {"redis", "rediss"} or not parsed.hostname or not parsed.port:
+            raise ValueError("Invalid REDIS_URL (expected redis:// or rediss:// with host and explicit port)")
+        options: dict = {"host": parsed.hostname, "port": parsed.port}
+        username = unquote(parsed.username or "")
+        password = unquote(parsed.password or "")
+        if username:
+            options["username"] = username
+        if password:
+            options["password"] = password
+        if parsed.scheme == "rediss":
+            options["tls"] = True
+        return options
+
+    host = os.getenv("REDIS_HOST", "redis").strip()
+    port_raw = os.getenv("REDIS_PORT", "6379").strip()
+    try:
+        port = int(port_raw)
+    except ValueError as exc:
+        raise ValueError("Invalid REDIS_PORT") from exc
+    if not host or port <= 0:
+        raise ValueError("Invalid REDIS_HOST or REDIS_PORT")
+    options = {"host": host, "port": port}
+    username = os.getenv("REDIS_USERNAME", "").strip()
+    password = os.getenv("REDIS_PASSWORD")
+    if username:
+        options["username"] = username
+    if password and password.strip():
+        options["password"] = password
+    if os.getenv("REDIS_TLS", "").strip() == "true":
+        options["tls"] = True
+    return options
+
+
+QUEUE_OPTS = {"connection": _redis_connection_options()}
 
 outbound_queue: Queue | None = None
 worker: Worker | None = None

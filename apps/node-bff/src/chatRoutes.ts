@@ -36,6 +36,57 @@ function webIdentity(tenantId: string): string {
   return `web:${tenantId}`;
 }
 
+function webChannelId(tenantId: string): string {
+  const digest = crypto.createHash("sha256").update(`sifi:web:${tenantId.trim().toLowerCase()}`).digest();
+  const bytes = digest.subarray(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20, 32),
+  ].join("-");
+}
+
+type WebActionWebhookPayload = {
+  job_id: string;
+  tenant_id: string;
+  channel_type: "web";
+  channel_id: string;
+  binding_id: string | null;
+  telegram_session: "active" | "relink_required";
+  external_user_id: string;
+  text: string;
+  timestamp: string;
+};
+
+function dispatchWebActionWebhook(payload: WebActionWebhookPayload): void {
+  const url = process.env.WEB_ACTION_WEBHOOK_URL?.trim();
+  const secret = process.env.WEB_ACTION_WEBHOOK_SECRET?.trim();
+  if (!url || !secret) return;
+  const body = JSON.stringify(payload);
+  const signature = crypto.createHmac("sha256", secret).update(body).digest("hex");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  void fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Sifi-Event": "web.chat.action",
+      "X-Sifi-Signature": signature,
+    },
+    body,
+    signal: controller.signal,
+  })
+    .catch(() => {
+      console.warn("[chat] web action webhook failed");
+    })
+    .finally(() => clearTimeout(timer));
+}
+
 export const chatRouter = Router();
 
 chatRouter.post("/api/chat", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
@@ -45,40 +96,54 @@ chatRouter.post("/api/chat", requireIdentity, asyncRoute(async (req: TenantReque
     return res.status(400).json({ ok: false, error: "missing_text" });
   }
 
-    const fallbackConnId = process.env.DEFAULT_CHANNEL_CONNECTION_ID?.trim() || "";
-    let connectionId = "";
-    const client = await getPool().connect();
-    try {
-      await client.query("BEGIN");
-      await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
-      const tenantConn = await client.query("SELECT id FROM public.channel_connections WHERE tenant_id = $1::uuid AND is_active = true ORDER BY created_at DESC NULLS LAST LIMIT 1", [tenantId]);
-      if (tenantConn.rowCount) {
-        connectionId = String(tenantConn.rows[0].id);
-      } else if (fallbackConnId) {
-        const defConn = await client.query("SELECT id FROM public.channel_connections WHERE id = $1::uuid AND tenant_id = $2::uuid AND is_active = true", [fallbackConnId, tenantId]);
-        if (defConn.rowCount) connectionId = String(defConn.rows[0].id);
+  const fallbackConnId = process.env.DEFAULT_CHANNEL_CONNECTION_ID?.trim() || "";
+  let channelId = "";
+  let bindingId: string | null = null;
+  let telegramSession: "active" | "relink_required" = "relink_required";
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+    const tenantConn = await client.query("SELECT id FROM public.channel_connections WHERE tenant_id = $1::uuid AND is_active = true ORDER BY created_at DESC NULLS LAST LIMIT 1", [tenantId]);
+    if (tenantConn.rowCount) {
+      channelId = String(tenantConn.rows[0].id);
+    } else if (fallbackConnId) {
+      const defConn = await client.query("SELECT id FROM public.channel_connections WHERE id = $1::uuid AND tenant_id = $2::uuid AND is_active = true", [fallbackConnId, tenantId]);
+      if (defConn.rowCount) channelId = String(defConn.rows[0].id);
+    }
+    const bindingConn = await client.query(
+      "SELECT id, channel_type FROM public.channel_bindings WHERE tenant_id = $1::uuid AND status = 'active' ORDER BY (channel_type = 'telegram') DESC, created_at DESC NULLS LAST LIMIT 1",
+      [tenantId]
+    );
+    if (bindingConn.rowCount) {
+      bindingId = String(bindingConn.rows[0].id);
+      if (String(bindingConn.rows[0].channel_type) === "telegram") {
+        telegramSession = "active";
       }
-      if (!connectionId) {
-        const bindingConn = await client.query("SELECT id FROM public.channel_bindings WHERE tenant_id = $1::uuid AND status = 'active' ORDER BY created_at DESC NULLS LAST LIMIT 1", [tenantId]);
-        if (bindingConn.rowCount) connectionId = String(bindingConn.rows[0].id);
-      }
-      await client.query("COMMIT");
-    } catch (err) { await client.query("ROLLBACK").catch(() => {}); throw err; } finally { client.release(); }
-    if (!connectionId) return res.status(503).json({ ok: false, error: "web_chat_unavailable" });
+    }
+    await client.query("COMMIT");
+  } catch (err) { await client.query("ROLLBACK").catch(() => {}); throw err; } finally { client.release(); }
+  if (!channelId) channelId = webChannelId(tenantId);
 
   const jobId = crypto.randomUUID();
   const externalId = webIdentity(tenantId);
   const now = new Date().toISOString();
-  const payload = {
+  const webhookPayload: WebActionWebhookPayload = {
     job_id: jobId,
-    direction: "inbound",
     tenant_id: tenantId,
     channel_type: "web",
-    channel_connection_id: connectionId,
+    channel_id: channelId,
+    binding_id: bindingId,
+    telegram_session: telegramSession,
     external_user_id: externalId,
-    external_chat_id: externalId,
     text,
     timestamp: now,
+  };
+  const payload = {
+    ...webhookPayload,
+    direction: "inbound",
+    channel_connection_id: channelId,
+    external_chat_id: externalId,
     provider: "web" as const,
     event_id: jobId,
     link_code: "",
@@ -93,7 +158,16 @@ chatRouter.post("/api/chat", requireIdentity, asyncRoute(async (req: TenantReque
     removeOnFail: 1000,
   });
 
-  return res.status(202).json({ ok: true, job_id: `web-${jobId}`, message_id: jobId });
+  dispatchWebActionWebhook(webhookPayload);
+
+  return res.status(202).json({
+    ok: true,
+    job_id: `web-${jobId}`,
+    message_id: jobId,
+    channel_id: channelId,
+    binding_id: bindingId,
+    telegram_session: telegramSession,
+  });
 }));
 
 chatRouter.get("/api/chat/messages", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
