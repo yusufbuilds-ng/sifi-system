@@ -102,13 +102,42 @@ export function App() {
   const [memories, setMemories] = useState<Array<{ id: string; memory_key?: string; content: string; created_at?: string }>>([]);
   const [telemetryLoading, setTelemetryLoading] = useState(false);
   const [telemetryLoaded, setTelemetryLoaded] = useState(false);
-  const [tenantAuthToken, setTenantAuthToken] = useState<{ status: "active" | "none"; token_prefix: string | null; token_masked: string | null; created_at: string | null } | null>(null);
-  const [tenantAuthTokenLoaded, setTenantAuthTokenLoaded] = useState(false);
-  const [revealedTenantToken, setRevealedTenantToken] = useState<string | null>(null);
+  type EnrollmentToken = {
+    id: string;
+    name: string | null;
+    token_prefix: string | null;
+    token_masked: string | null;
+    created_by_user_id: string | null;
+    created_by_email: string | null;
+    created_at: string;
+    last_used_at: string | null;
+    expires_at: string | null;
+    revoked_at: string | null;
+    enrollment_count: number;
+    status: "active" | "expired" | "revoked";
+    legacy: boolean;
+  };
+  const [enrollmentTokens, setEnrollmentTokens] = useState<EnrollmentToken[]>([]);
+  const [enrollmentTokensLoaded, setEnrollmentTokensLoaded] = useState(false);
+  const [enrollmentTokensCanManageAll, setEnrollmentTokensCanManageAll] = useState(false);
+  const [newTokenName, setNewTokenName] = useState("");
+  const [newTokenExpiresDays, setNewTokenExpiresDays] = useState("");
+  const [renamingTokenId, setRenamingTokenId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [revealedEnrollmentToken, setRevealedEnrollmentToken] = useState<{ token: string; enroll_command: string } | null>(null);
   const [tokenBusy, setTokenBusy] = useState(false);
 
   const activeCount = useMemo(() => Object.values(connected).filter(Boolean).length, [connected]);
   const controlUrl = useMemo(() => (typeof window !== "undefined" ? window.location.origin : "<CONTROL_URL>"), []);
+  const nodeBffOrigin = useMemo(() => {
+    const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+    const configured = (env?.VITE_NODE_BFF_ORIGIN || env?.VITE_API_ORIGIN || "").trim().replace(/\/+$/, "");
+    if (configured) return configured;
+    if (typeof window !== "undefined" && window.location.port === "5173") return window.location.origin;
+    if (typeof window !== "undefined" && window.location.hostname.endsWith(".netlify.app")) return "<NODE_BFF_ORIGIN>";
+    return controlUrl;
+  }, [controlUrl]);
+  const enrollOrigin = nodeBffOrigin || controlUrl;
   const chatToken = sessionMode === "opaque" ? opaqueToken.trim() : token;
   const handleChatInvalidIdentity = useCallback(() => {
     setOpaqueToken("");
@@ -125,9 +154,9 @@ export function App() {
     setConnector(null);
     setToolRuns([]);
     setMemories([]);
-    setTenantAuthToken(null);
-    setTenantAuthTokenLoaded(false);
-    setRevealedTenantToken(null);
+    setEnrollmentTokens([]);
+    setEnrollmentTokensLoaded(false);
+    setRevealedEnrollmentToken(null);
     setConnectSession(null);
     setOpaqueToken("");
     setSessionMode("bootstrap");
@@ -194,27 +223,19 @@ export function App() {
     }
   }
 
-  async function loadTenantAuthToken(authToken: string) {
+  async function loadEnrollmentTokens(authToken: string) {
     try {
-      const res = await fetch("/api/agent/auth-token", {
+      const res = await fetch("/api/agent/enrollment-tokens", {
         headers: { Authorization: `Bearer ${authToken}` },
       });
       if (!res.ok) return;
       const data = await res.json().catch(() => null);
       if (!data || data.ok !== true) return;
-      const prefix = typeof data.token_prefix === "string" && data.token_prefix ? data.token_prefix : null;
-      const masked = typeof data.token_masked === "string" && data.token_masked
-        ? data.token_masked
-        : prefix ? `${prefix}••••••••` : null;
-      setTenantAuthToken({
-        status: data.status === "active" && prefix ? "active" : "none",
-        token_prefix: prefix,
-        token_masked: masked,
-        created_at: typeof data.created_at === "string" ? data.created_at : null,
-      });
-      setTenantAuthTokenLoaded(true);
+      setEnrollmentTokens(Array.isArray(data.tokens) ? data.tokens : []);
+      setEnrollmentTokensCanManageAll(Boolean(data.can_manage_all));
+      setEnrollmentTokensLoaded(true);
     } catch (err) {
-      reportClientError("loadTenantAuthToken", err);
+      reportClientError("loadEnrollmentTokens", err);
     }
   }
 
@@ -241,7 +262,7 @@ export function App() {
   useEffect(() => {
     if (!token || !verified) return;
     void loadTelemetry(token).catch((err) => reportClientError("loadTelemetry", err));
-    void loadTenantAuthToken(token);
+    void loadEnrollmentTokens(token);
     const timer = window.setInterval(() => {
       void loadTelemetry(token).catch((err) => reportClientError("loadTelemetry", err));
     }, 4000);
@@ -575,33 +596,74 @@ export function App() {
     }
   }
 
-  async function regenerateTenantAuthToken() {
+  async function createEnrollmentToken() {
     if (!token) return;
     setTokenBusy(true);
     setNotice(null);
     try {
-      const res = await fetch("/api/agent/auth-token/regenerate", {
+      const body: Record<string, unknown> = { name: newTokenName.trim() || "Enrollment token" };
+      if (newTokenExpiresDays) body.expires_in_days = Number(newTokenExpiresDays);
+      const res = await fetch("/api/agent/enrollment-tokens", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok || typeof data?.token !== "string") {
+        setNotice(data?.error === "invalid_expires_in_days" ? "Expiration must be between 1 and 3650 days." : "Could not create enrollment token.");
+        return;
+      }
+      setRevealedEnrollmentToken({
+        token: data.token,
+        enroll_command: `sudo sifi-aws-agent enroll --server ${enrollOrigin} --token ${data.token}`,
+      });
+      setNewTokenName("");
+      setNewTokenExpiresDays("");
+      await loadEnrollmentTokens(token);
+      setNotice("Enrollment token created. Copy it now; it is shown only once.");
+    } finally {
+      setTokenBusy(false);
+    }
+  }
+
+  async function renameEnrollmentToken(id: string, name: string) {
+    if (!token || !name.trim()) return;
+    setTokenBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch(`/api/agent/enrollment-tokens/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setNotice(data?.error === "forbidden" ? "You can only rename tokens you created." : "Could not rename enrollment token.");
+        return;
+      }
+      setRenamingTokenId(null);
+      await loadEnrollmentTokens(token);
+    } finally {
+      setTokenBusy(false);
+    }
+  }
+
+  async function revokeEnrollmentToken(id: string) {
+    if (!token) return;
+    setTokenBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch(`/api/agent/enrollment-tokens/${encodeURIComponent(id)}/revoke`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.ok || typeof data?.token !== "string") {
-        setNotice("Could not regenerate tenant auth token.");
+      if (!res.ok || !data?.ok) {
+        setNotice(data?.error === "forbidden" ? "You can only revoke tokens you created." : "Could not revoke enrollment token.");
         return;
       }
-      const prefix = typeof data.token_prefix === "string" && data.token_prefix ? data.token_prefix : data.token.slice(0, 13);
-      const masked = typeof data.token_masked === "string" && data.token_masked
-        ? data.token_masked
-        : `${prefix}••••••••`;
-      setRevealedTenantToken(data.token);
-      setTenantAuthToken({
-        status: "active",
-        token_prefix: prefix,
-        token_masked: masked,
-        created_at: typeof data.created_at === "string" ? data.created_at : null,
-      });
-      setTenantAuthTokenLoaded(true);
-      setNotice("Tenant auth token regenerated. Previous token was revoked.");
+      await loadEnrollmentTokens(token);
+      setNotice("Enrollment token revoked. Already-enrolled servers remain connected.");
     } finally {
       setTokenBusy(false);
     }
@@ -721,9 +783,9 @@ export function App() {
       setConnector(null);
       setToolRuns([]);
       setMemories([]);
-      setTenantAuthToken(null);
-      setTenantAuthTokenLoaded(false);
-      setRevealedTenantToken(null);
+      setEnrollmentTokens([]);
+      setEnrollmentTokensLoaded(false);
+      setRevealedEnrollmentToken(null);
       setConnectSession(null);
       setOpaqueToken("");
       setSessionMode("bootstrap");
@@ -1043,50 +1105,99 @@ export function App() {
         {tab === "channels" && (
           <div className="space-y-6">
             <section className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
-              <div className="flex flex-col gap-3 border-b border-[#e2e8f0] px-5 py-4 sm:flex-row sm:items-start sm:justify-between">
-                <div>
-                  <h3 className="font-display text-sm font-semibold text-slate-900">Tenant Auth Token</h3>
-                  <p className="mt-1 text-xs text-slate-500">Use this token to enroll servers. Regenerating revokes the previous token immediately; already-enrolled servers keep their own host credentials.</p>
-                </div>
-                <button onClick={() => void regenerateTenantAuthToken()} disabled={tokenBusy} className="rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50">
-                  {tokenBusy ? "Regenerating..." : "Regenerate token"}
-                </button>
+              <div className="border-b border-[#e2e8f0] px-5 py-4">
+                <h3 className="font-display text-sm font-semibold text-slate-900">Tenant Enrollment Tokens</h3>
+                <p className="mt-1 text-xs text-slate-500">Create named keys to enroll servers with <code className="font-mono-ui">sifi-aws-agent</code>. Only the hash and prefix are stored; plaintext is shown once. Revoking or expiring a key does not disconnect already-enrolled servers.</p>
+                <p className="mt-1 text-xs text-slate-500">API origin for enroll commands: <code className="font-mono-ui">{enrollOrigin}</code>{enrollOrigin === "<NODE_BFF_ORIGIN>" ? " (set VITE_NODE_BFF_ORIGIN to your node-bff ingress origin)" : ""}</p>
               </div>
               <div className="space-y-4 px-5 py-4">
-                <div className="grid gap-4 sm:grid-cols-3">
-                  <div>
-                    <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-500">Status</p>
-                    <p className="mt-1 text-sm text-slate-900">{!tenantAuthTokenLoaded ? "Loading..." : tenantAuthToken?.status === "active" ? "Active" : "No active token"}</p>
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                  <div className="flex-1">
+                    <label className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-500" htmlFor="enroll-token-name">Token name</label>
+                    <input id="enroll-token-name" value={newTokenName} onChange={(e) => setNewTokenName(e.target.value)} placeholder="e.g. Production web-01" maxLength={120} className="mt-1 w-full rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900" />
                   </div>
                   <div>
-                    <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-500">Token prefix</p>
-                    <p className="mt-1 font-mono-ui text-sm text-slate-900">{tenantAuthToken?.token_masked || tenantAuthToken?.token_prefix || "—"}</p>
+                    <label className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-500" htmlFor="enroll-token-expires">Expires</label>
+                    <select id="enroll-token-expires" value={newTokenExpiresDays} onChange={(e) => setNewTokenExpiresDays(e.target.value)} className="mt-1 rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900">
+                      <option value="">Never</option>
+                      <option value="30">30 days</option>
+                      <option value="90">90 days</option>
+                      <option value="365">365 days</option>
+                    </select>
                   </div>
-                  <div>
-                    <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-500">Created</p>
-                    <p className="mt-1 text-sm text-slate-900">{tenantAuthToken?.created_at ? new Date(tenantAuthToken.created_at).toLocaleString() : "—"}</p>
-                  </div>
+                  <button onClick={() => void createEnrollmentToken()} disabled={tokenBusy} className="rounded-sm border border-slate-900 bg-slate-900 px-3 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50">
+                    {tokenBusy ? "Working..." : "Create token"}
+                  </button>
                 </div>
 
-                {revealedTenantToken && (
+                {revealedEnrollmentToken && (
                   <div className="rounded-sm border border-amber-200 bg-amber-50 p-3">
-                    <p className="text-xs font-medium text-amber-900">New token (shown once)</p>
+                    <p className="text-xs font-medium text-amber-900">New token (shown once — copy now)</p>
                     <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
-                      <code className="block flex-1 overflow-x-auto rounded-sm border border-amber-200 bg-white px-3 py-2 font-mono-ui text-xs text-slate-900">{revealedTenantToken}</code>
-                      <button onClick={() => void copyText(revealedTenantToken, "Token")} className="rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Copy</button>
+                      <code className="block flex-1 overflow-x-auto rounded-sm border border-amber-200 bg-white px-3 py-2 font-mono-ui text-xs text-slate-900">{revealedEnrollmentToken.token}</code>
+                      <button onClick={() => void copyText(revealedEnrollmentToken.token, "Token")} className="rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Copy token</button>
                     </div>
-                    <p className="mt-2 text-xs text-amber-800">Shown once. Previous token is immediately revoked. Already-enrolled servers remain connected.</p>
+                    <p className="mt-3 text-[11px] font-medium uppercase tracking-[0.06em] text-amber-900">Enroll command</p>
+                    <div className="mt-1 flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <code className="block flex-1 overflow-x-auto rounded-sm border border-amber-200 bg-white px-3 py-2 font-mono-ui text-xs text-slate-900">{revealedEnrollmentToken.enroll_command}</code>
+                      <button onClick={() => void copyText(revealedEnrollmentToken.enroll_command, "Enroll command")} className="rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Copy</button>
+                    </div>
+                    <p className="mt-2 text-xs text-amber-800">Shown once. Already-enrolled servers keep their own per-host lease.</p>
                   </div>
                 )}
 
-                <div>
-                  <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-500">Enroll command</p>
-                  <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
-                    <code className="block flex-1 overflow-x-auto rounded-sm border border-slate-200 bg-slate-50 px-3 py-2 font-mono-ui text-xs text-slate-800">
-                      {`sudo sifi enroll --server ${controlUrl} --token ${revealedTenantToken || "<TENANT_AUTH_TOKEN>"}`}
-                    </code>
-                    <button onClick={() => void copyText(`sudo sifi enroll --server ${controlUrl} --token ${revealedTenantToken || "<TENANT_AUTH_TOKEN>"}`, "Enroll command")} className="rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Copy</button>
-                  </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-[11px] uppercase tracking-[0.06em] text-slate-500">
+                        <th className="px-3 py-2">Name</th>
+                        <th className="px-3 py-2">Prefix</th>
+                        <th className="px-3 py-2">Status</th>
+                        <th className="px-3 py-2">Created by</th>
+                        <th className="px-3 py-2">Created</th>
+                        <th className="px-3 py-2">Last used</th>
+                        <th className="px-3 py-2">Expires</th>
+                        <th className="px-3 py-2">Enrollments</th>
+                        <th className="px-3 py-2">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {!enrollmentTokensLoaded && (
+                        <tr><td colSpan={9} className="px-3 py-3 text-slate-500">Loading...</td></tr>
+                      )}
+                      {enrollmentTokensLoaded && enrollmentTokens.length === 0 && (
+                        <tr><td colSpan={9} className="px-3 py-3 text-slate-500">No enrollment tokens yet.</td></tr>
+                      )}
+                      {enrollmentTokens.map((item) => (
+                        <tr key={item.id}>
+                          <td className="px-3 py-2">
+                            {renamingTokenId === item.id ? (
+                              <div className="flex gap-1">
+                                <input value={renameValue} onChange={(e) => setRenameValue(e.target.value)} maxLength={120} className="w-36 rounded-sm border border-slate-300 px-2 py-1 text-xs" />
+                                <button onClick={() => void renameEnrollmentToken(item.id, renameValue)} disabled={tokenBusy} className="rounded-sm border border-slate-300 px-2 py-1 text-xs">Save</button>
+                                <button onClick={() => setRenamingTokenId(null)} className="rounded-sm border border-slate-300 px-2 py-1 text-xs">Cancel</button>
+                              </div>
+                            ) : (
+                              <span className="font-medium text-slate-900">{item.name || "Enrollment token"}</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2 font-mono-ui text-slate-700">{item.token_masked || item.token_prefix || "—"}</td>
+                          <td className="px-3 py-2">
+                            <span className={item.status === "active" ? "text-emerald-700" : "text-slate-500"}>{item.status}</span>
+                          </td>
+                          <td className="px-3 py-2 text-slate-600">{item.created_by_email || "—"}</td>
+                          <td className="px-3 py-2 text-slate-500">{item.created_at ? new Date(item.created_at).toLocaleString() : "—"}</td>
+                          <td className="px-3 py-2 text-slate-500">{item.last_used_at ? new Date(item.last_used_at).toLocaleString() : "Never"}</td>
+                          <td className="px-3 py-2 text-slate-500">{item.expires_at ? new Date(item.expires_at).toLocaleString() : "Never"}</td>
+                          <td className="px-3 py-2 tabular-nums text-slate-600">{item.enrollment_count}</td>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            <button onClick={() => { setRenamingTokenId(item.id); setRenameValue(item.name || ""); }} disabled={tokenBusy || item.status === "revoked"} className="mr-2 rounded-sm border border-slate-300 px-2 py-1 text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-40">Rename</button>
+                            <button onClick={() => void revokeEnrollmentToken(item.id)} disabled={tokenBusy || item.status === "revoked"} className="rounded-sm border border-rose-300 px-2 py-1 text-xs text-rose-700 hover:bg-rose-50 disabled:opacity-40">Revoke</button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               </div>
             </section>
