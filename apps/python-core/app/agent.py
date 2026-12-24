@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .guardrails import prune_tool_output, redact_secrets, require_tenant_id, validate_inbound_payload
+from .host_inventory import answer_host_question, host_inventory_context, load_host_inventory
 from .memory import get_profile, recall_memory, save_memory, update_profile
 from .playbooks import record_playbook_run, select_playbook
 from .tenant_guard import TenantInferencePolicy
@@ -260,6 +261,11 @@ def run_agent(payload: dict[str, Any], history: list[dict[str, str]], *, context
     if not user_text:
         return AgentResult(text="Please send a message.", tools_used=[], loop_reason="empty_input")
 
+    hosts = load_host_inventory(ctx.tenant_id)
+    grounded = answer_host_question(user_text, hosts)
+    if grounded is not None:
+        return AgentResult(text=redact_secrets(grounded)[:4000], tools_used=[], loop_reason="host_inventory_grounded")
+
     registry = load_tenant_registry(ctx.tenant_id)
     allowed = tool_permissions(ctx.tenant_id)
     candidates = select_tools(user_text, registry, allowed=allowed, limit=3)
@@ -276,7 +282,8 @@ def run_agent(payload: dict[str, Any], history: list[dict[str, str]], *, context
         f"Tenant scope: {ctx.tenant_id}. Channel: {ctx.channel_type}. "
         f"Available tools: {json.dumps(tool_plan, ensure_ascii=True)}. "
         f"Profile: {json.dumps(prune_tool_output(profile), ensure_ascii=True)}. "
-        f"Playbooks: {json.dumps(prune_tool_output(playbooks), ensure_ascii=True)}."
+        f"Playbooks: {json.dumps(prune_tool_output(playbooks), ensure_ascii=True)}. "
+        f"{host_inventory_context(hosts)}"
     )
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system[:8000]},

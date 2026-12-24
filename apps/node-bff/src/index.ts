@@ -21,7 +21,7 @@ import { discordRouter } from "./discordRoutes.js";
 import { connectorCommandQueue, connectorResultQueue, startConnectorWorker } from "./connectorQueue.js";
 import { resolveTelegramTenantId } from "./tenantResolver.js";
 import { workspaceRouter } from "./workspaceRoutes.js";
-import { agentRouter } from "./agentRoutes.js";
+import { getAgentRouter } from "./agentRoutes.js";
 import { authRouter } from "./authRoutes.js";
 import { enterpriseAuthRouter } from "./enterpriseAuth.js";
 import { identityRouter } from "./identityAuth.js";
@@ -231,7 +231,7 @@ app.use(discordRouter);
 app.use(chatRouter);
 app.use(connectorRouter);
 app.use(workspaceRouter);
-app.use(agentRouter);
+app.use(getAgentRouter());
 
 app.use("/api", (_req, res) => {
   res.status(404).json({ ok: false, error: "not_found" });

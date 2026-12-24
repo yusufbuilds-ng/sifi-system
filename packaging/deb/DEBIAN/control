@@ -2,9 +2,8 @@ Package: sifi
 Version: 0.1.0
 Section: utils
 Priority: optional
-Architecture: all
-Depends: docker.io, docker-compose-plugin
+Architecture: amd64
+Depends: ca-certificates
 Maintainer: Sifi Systems <ops@sifi.example>
-Description: Sifi Enterprise self-host stack
- Draft package scaffold providing pinned compose images, a systemd unit,
- and a 0600 /etc/sifi/.env secret file seeded from /opt/sifi/.env.example.
+Description: Sifi Enterprise agent and self-host scaffold
+ Installs sifi-aws-agent, systemd unit, and /etc/sifi-agent enrollment scaffold.

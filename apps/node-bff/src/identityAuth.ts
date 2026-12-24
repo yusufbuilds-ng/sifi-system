@@ -10,6 +10,7 @@ export interface IdentityContext {
   subject: string;
   email: string;
   role: string;
+  user_id?: string | null;
   scopes?: string[];
 }
 
@@ -23,6 +24,7 @@ interface IdentityResolution {
   email: string;
   provider: IdentityProvider;
   subject: string;
+  userId?: string | null;
   scopes?: string[];
 }
 
@@ -56,12 +58,23 @@ async function resolveSessionMembership(
   );
   const row = result.rows[0];
   if (!row) return null;
+  let userId: string | null = null;
+  try {
+    const u = await db.query<{ user_id: string }>(
+      "SELECT user_id FROM public.resolve_tenant_user_id($1::uuid, $2)",
+      [tenantId, String(row.email)]
+    );
+    userId = u.rows[0]?.user_id ? String(u.rows[0].user_id) : null;
+  } catch {
+    userId = null;
+  }
   return {
     tenantId: String(row.tenant_id),
     role: String(row.role),
     email: String(row.email),
     provider,
     subject: `${provider}:${row.email}`,
+    userId,
   };
 }
 
@@ -118,6 +131,7 @@ export function createRequireIdentity(db: TokenQueryable = getTokenPool()) {
           subject: resolved.subject,
           email: resolved.email,
           role: resolved.role,
+          ...(resolved.userId ? { user_id: resolved.userId } : {}),
           ...(resolved.scopes ? { scopes: resolved.scopes } : {}),
         };
         return next();
