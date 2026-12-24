@@ -7,6 +7,7 @@ import { inboundQueue } from "./ingressQueue.js";
 import { createPgPool } from "./dbConfig.js";
 import { redactLogText } from "./logRedact.js";
 import { signWebActionSignature } from "./webhookVerify.js";
+import { resolveActiveWebChannelConnection, webIdentity } from "./webChannel.js";
 
 function asyncRoute(handler: (req: TenantRequest, res: Response) => Promise<unknown>) {
   return (req: Request, res: Response) => {
@@ -32,25 +33,6 @@ function getPool(): Pool {
     defaultDatabase: "sifi",
   });
   return pool;
-}
-
-function webIdentity(tenantId: string): string {
-  return `web:${tenantId}`;
-}
-
-function webChannelId(tenantId: string): string {
-  const digest = crypto.createHash("sha256").update(`sifi:web:${tenantId.trim().toLowerCase()}`).digest();
-  const bytes = digest.subarray(0, 16);
-  bytes[6] = (bytes[6] & 0x0f) | 0x50;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = bytes.toString("hex");
-  return [
-    hex.slice(0, 8),
-    hex.slice(8, 12),
-    hex.slice(12, 16),
-    hex.slice(16, 20),
-    hex.slice(20, 32),
-  ].join("-");
 }
 
 type WebActionWebhookPayload = {
@@ -104,20 +86,18 @@ chatRouter.post("/api/chat", requireIdentity, asyncRoute(async (req: TenantReque
     return res.status(400).json({ ok: false, error: "missing_text" });
   }
 
-  const channelId = webChannelId(tenantId);
-  const normalizedTenantId = tenantId.trim().toLowerCase();
+  const identityMeta = (req as TenantRequest & { identity?: Record<string, unknown> }).identity;
+  const boundConnectionId = typeof identityMeta?.channel_connection_id === "string"
+    ? identityMeta.channel_connection_id
+    : process.env.DEFAULT_CHANNEL_CONNECTION_ID?.trim() || "";
+  let channelId: string | null = null;
   let bindingId: string | null = null;
   let telegramSession: "active" | "relink_required" = "relink_required";
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
-    await client.query(
-      `INSERT INTO public.channel_connections (id, tenant_id, channel_type, external_id, encrypted_credentials)
-       VALUES ($1::uuid, $2::uuid, 'web', $3, '')
-       ON CONFLICT (id) DO NOTHING`,
-      [channelId, tenantId, `web:${normalizedTenantId}`]
-    );
+    channelId = await resolveActiveWebChannelConnection(client, tenantId, boundConnectionId);
     const bindingConn = await client.query(
       "SELECT id, channel_type FROM public.channel_bindings WHERE tenant_id = $1::uuid AND status = 'active' ORDER BY (channel_type = 'telegram') DESC, created_at DESC NULLS LAST LIMIT 1",
       [tenantId]
@@ -130,6 +110,15 @@ chatRouter.post("/api/chat", requireIdentity, asyncRoute(async (req: TenantReque
     }
     await client.query("COMMIT");
   } catch (err) { await client.query("ROLLBACK").catch(() => {}); throw err; } finally { client.release(); }
+
+  if (!channelId) {
+    console.warn("[chat] no active web channel_connection_id", redactLogText(tenantId));
+    return res.status(503).json({ ok: false, error: "web_chat_unavailable" });
+  }
+  if (identityMeta && boundConnectionId && boundConnectionId !== channelId) {
+    identityMeta.channel_connection_id = channelId;
+    console.warn("[chat] stale channel_connection_id re-provisioned", redactLogText(tenantId));
+  }
 
   const jobId = crypto.randomUUID();
   const externalId = webIdentity(tenantId);

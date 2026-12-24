@@ -140,6 +140,7 @@ class GroqConfigAndFallbackTests(unittest.TestCase):
              patch.object(core_main.logger, "warning", side_effect=lambda *a, **kw: logs.append(" ".join(map(str, a)))), \
              patch.object(core_main.logger, "error", side_effect=lambda *a, **kw: logs.append(" ".join(map(str, a)))), \
              patch.object(core_main, "claim_binding_from_inbound", side_effect=fake_claim), \
+             patch.object(core_main, "resolve_active_channel_connection", return_value=CHANNEL), \
              patch.object(core_main, "persist_turn_and_fetch_context", side_effect=fake_persist_user), \
              patch.object(core_main, "run_agent", side_effect=fake_run_agent), \
              patch.object(core_main, "persist_assistant_turn", side_effect=fake_persist_assistant), \
@@ -170,6 +171,79 @@ class GroqConfigAndFallbackTests(unittest.TestCase):
 
     def test_timeout_provider_persists_user_turn_then_degraded_notice(self):
         self._run_inbound_with_provider_error("timeout")
+
+
+ACTIVE_CONN = "a74e4268-d005-53ab-844f-391bf4d39954"
+STALE_CONN = "b83a518b-24de-4536-a2f2-183ae626a1a9"
+
+
+class ForeignKeyErrorGuardTests(unittest.TestCase):
+    def _payload(self):
+        payload = make_payload()
+        payload["channel_connection_id"] = STALE_CONN
+        return payload
+
+    def _run(self, resolve_return, user_persist=None, warnings=None):
+        seen = []
+        logs = []
+
+        def fake_claim(ctx, data):
+            return None
+
+        def fake_persist_user(ctx, text, limit):
+            seen.append(("user", ctx.channel_connection_id, text))
+            if user_persist:
+                user_persist(ctx)
+            return [{"role": "user", "content": text}]
+
+        def fake_run_agent(data, history, *, context):
+            seen.append(("agent", context.channel_connection_id))
+            raise LLMProviderError("rate_limited", "LLM request failed: 429")
+
+        def fake_persist_assistant(ctx, text, *, metadata=None):
+            seen.append(("assistant", ctx.channel_connection_id, metadata))
+
+        async def fake_enqueue(out_payload, source_job_id):
+            seen.append(("enqueue", out_payload["channel_connection_id"]))
+            return True
+
+        with patch.dict(os.environ, {"GROQ_API_KEY": RAW_KEY}, clear=True), \
+             patch.object(core_main.logger, "warning", side_effect=lambda *a, **kw: logs.append(" ".join(map(str, a)))), \
+             patch.object(core_main.logger, "error", side_effect=lambda *a, **kw: logs.append(" ".join(map(str, a)))), \
+             patch.object(core_main, "claim_binding_from_inbound", side_effect=fake_claim), \
+             patch.object(core_main, "resolve_active_channel_connection", return_value=resolve_return), \
+             patch.object(core_main, "persist_turn_and_fetch_context", side_effect=fake_persist_user), \
+             patch.object(core_main, "run_agent", side_effect=fake_run_agent), \
+             patch.object(core_main, "persist_assistant_turn", side_effect=fake_persist_assistant), \
+             patch.object(core_main, "_enqueue_outbound", side_effect=fake_enqueue):
+            result = asyncio.run(core_main.handle_inbound(FakeJob(self._payload()), None))
+        if warnings is not None:
+            warnings.extend(logs)
+        return result, seen
+
+    def test_stale_connection_rebound_and_429_degraded_persists_user_and_notice(self):
+        result, seen = self._run(ACTIVE_CONN)
+        self.assertEqual(result, {"status": "degraded", "reason": "rate_limited"})
+        self.assertEqual([s[1] for s in seen], [ACTIVE_CONN, ACTIVE_CONN, ACTIVE_CONN, ACTIVE_CONN])
+        self.assertEqual(seen[2][2]["fallback_reason"], "rate_limited")
+        self.assertTrue(seen[2][2]["retryable"])
+
+    def test_no_active_web_connection_quarantines_without_insert(self):
+        warnings = []
+        result, seen = self._run(None, warnings=warnings)
+        self.assertEqual(result, {"status": "quarantined", "reason": "channel_connection_unavailable"})
+        self.assertEqual(seen, [])
+        self.assertTrue(any("inbound_terminal channel_connection_unavailable" in line for line in warnings))
+
+    def test_fk_violation_on_persist_quarantines_terminal(self):
+        class FkViolation(Exception):
+            sqlstate = "23503"
+
+        warnings = []
+        result, seen = self._run(ACTIVE_CONN, user_persist=lambda ctx: (_ for _ in ()).throw(FkViolation("fk")), warnings=warnings)
+        self.assertEqual(result, {"status": "quarantined", "reason": "foreign_key_violation"})
+        self.assertEqual([s[0] for s in seen], ["user"])
+        self.assertTrue(any("inbound_terminal foreign_key_violation" in line for line in warnings))
 
 
 if __name__ == "__main__":

@@ -132,6 +132,34 @@ def valid_uuid(val: object) -> str | None:
         return None
 
 
+def resolve_active_channel_connection(tenant_id: str, preferred_id: str | None = None) -> str | None:
+    tid = valid_uuid(tenant_id)
+    if not tid:
+        return None
+    pref = valid_uuid(preferred_id) if preferred_id else None
+    with tenant_conn(tid) as conn:
+        with conn.cursor() as cur:
+            if pref:
+                cur.execute(
+                    """SELECT id FROM public.channel_connections
+                       WHERE id = %s::uuid AND tenant_id = %s::uuid AND channel_type = 'web'
+                         AND is_active = true AND revoked_at IS NULL""",
+                    (pref, tid),
+                )
+                row = cur.fetchone()
+                if row:
+                    return str(row[0])
+            cur.execute(
+                """SELECT id FROM public.channel_connections
+                   WHERE tenant_id = %s::uuid AND channel_type = 'web'
+                     AND is_active = true AND revoked_at IS NULL
+                   ORDER BY created_at DESC NULLS LAST LIMIT 1""",
+                (tid,),
+            )
+            row = cur.fetchone()
+            return str(row[0]) if row else None
+
+
 @contextmanager
 def tenant_conn(tenant_id: str):
     tid = valid_uuid(tenant_id)

@@ -4,6 +4,7 @@ import logging
 import os
 import re
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from urllib.parse import unquote, urlparse
 
 import psycopg
@@ -11,7 +12,7 @@ from bullmq import Queue, Worker
 from fastapi import FastAPI
 
 from .agent import AgentContext, LLMProviderError, run_agent
-from .db import describe_pg_target, pg_conninfo, tenant_conn
+from .db import describe_pg_target, pg_conninfo, resolve_active_channel_connection, tenant_conn
 from .guardrails import TenantIsolationError, redact_secrets, validate_inbound_payload
 
 logging.basicConfig(level=logging.INFO)
@@ -84,6 +85,10 @@ def _degraded_notice(job_id: str, reason: str) -> str:
 
 def _job_log_id(job, data: dict) -> str:
     return str(getattr(job, "id", "") or data.get("job_id") or "")[:128]
+
+
+def _is_fk_violation(exc: Exception) -> bool:
+    return getattr(exc, "sqlstate", None) == "23503"
 
 
 def persist_turn_and_fetch_context(ctx: AgentContext, text: str, limit: int = 6) -> list[dict]:
@@ -226,6 +231,32 @@ async def handle_inbound(job, token):
 
     logger.info("Processing inbound job id=%s channel=%s tenant=%s", ctx.job_id or job_log_id, ctx.channel_type, ctx.tenant_id)
 
+    try:
+        verified_conn_id = await asyncio.to_thread(
+            resolve_active_channel_connection, ctx.tenant_id, ctx.channel_connection_id
+        )
+    except Exception as exc:
+        logger.error(
+            "channel_connection_lookup_failed job_id=%s tenant=%s err=%s",
+            ctx.job_id, ctx.tenant_id, redact_secrets(str(exc))[:200],
+        )
+        return {"status": "quarantined", "reason": "channel_connection_lookup_failed"}
+
+    if not verified_conn_id:
+        logger.warning(
+            "inbound_terminal channel_connection_unavailable job_id=%s tenant=%s channel=%s supplied_id=%s",
+            ctx.job_id, ctx.tenant_id, ctx.channel_type, ctx.channel_connection_id,
+        )
+        return {"status": "quarantined", "reason": "channel_connection_unavailable"}
+
+    if verified_conn_id != ctx.channel_connection_id:
+        logger.warning(
+            "inbound_channel_connection_rebound job_id=%s tenant=%s supplied_id=%s verified_id=%s",
+            ctx.job_id, ctx.tenant_id, ctx.channel_connection_id, verified_conn_id,
+        )
+        ctx = replace(ctx, channel_connection_id=verified_conn_id)
+        data = {**data, "channel_connection_id": verified_conn_id}
+
     claim_result = await asyncio.to_thread(claim_binding_from_inbound, ctx, data)
     if claim_result is not None:
         if outbound_queue is not None and claim_result.get("claimed") and claim_result.get("tenant_id") == ctx.tenant_id:
@@ -250,6 +281,12 @@ async def handle_inbound(job, token):
         logger.warning("Tenant isolation failure job_id=%s err=%s", ctx.job_id, redact_secrets(str(exc))[:200])
         return {"status": "rejected", "reason": "tenant_isolation"}
     except Exception as exc:
+        if _is_fk_violation(exc):
+            logger.warning(
+                "inbound_terminal foreign_key_violation job_id=%s tenant=%s channel_connection_id=%s err=%s",
+                ctx.job_id, ctx.tenant_id, ctx.channel_connection_id, redact_secrets(str(exc))[:200],
+            )
+            return {"status": "quarantined", "reason": "foreign_key_violation"}
         logger.error("Inbound user turn persist failed job_id=%s err=%s", ctx.job_id, redact_secrets(str(exc))[:300])
         raise
 
@@ -275,6 +312,12 @@ async def handle_inbound(job, token):
         logger.warning("Tenant isolation failure job_id=%s err=%s", ctx.job_id, redact_secrets(str(exc))[:200])
         return {"status": "rejected", "reason": "tenant_isolation"}
     except Exception as exc:
+        if _is_fk_violation(exc):
+            logger.warning(
+                "inbound_terminal foreign_key_violation job_id=%s tenant=%s channel_connection_id=%s err=%s",
+                ctx.job_id, ctx.tenant_id, ctx.channel_connection_id, redact_secrets(str(exc))[:200],
+            )
+            return {"status": "quarantined", "reason": "foreign_key_violation"}
         logger.error("Inbound turn/reply failed job_id=%s err=%s", ctx.job_id, redact_secrets(str(exc))[:300])
         raise
 
