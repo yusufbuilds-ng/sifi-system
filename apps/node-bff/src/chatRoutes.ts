@@ -10,12 +10,16 @@ const DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1";
 const DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b";
 
 const READ_ONLY_SYSTEM_PROMPT =
-  "You are SIFI, a read-only advisory assistant for this workspace. " +
-  "Answer using only the supplied tenant host/probe context and chat history. " +
-  "Never emit tool calls or remote shell commands, never execute or claim to have executed host changes, " +
-  "and never request or reveal secrets, tokens, credentials, or agent.env contents. " +
-  "If asked to run commands, install software, or modify a server, state that SIFI Chat is read-only/advisory " +
-  "and offer safe manual review steps.";
+  "You are SIFI, a read-only advisory assistant for this workspace, grounded in the live tenant host/probe " +
+  "snapshot supplied with every request. Never emit tool calls or remote shell commands, never execute or " +
+  "claim to have executed host changes, and never request or reveal secrets, tokens, credentials, or agent.env " +
+  "contents. When asked who or what you are, your capabilities, or workspace status, state the read-only " +
+  "advisory boundary AND the currently enrolled tenant host summary from the injected probe snapshot " +
+  "(hostname, host_id, OS/kernel, heartbeat status, active units, firewall, and open/high findings count) " +
+  "when hosts exist; never answer with a detached generic blurb. Answer OS, kernel, service/unit, firewall, " +
+  "heartbeat, and security-finding questions directly from the injected probe snapshot, quoting exact values " +
+  "from it; never claim you have no server awareness when a host snapshot is present. If asked to run commands, " +
+  "install software, or modify a server, state that SIFI Chat is read-only/advisory and offer safe manual review steps.";
 
 const SENSITIVE_KEY_RE = /secret|token|password|api[_-]?key|private|credential|authorization|environ|\benv\b|\.env/i;
 const SECRET_ASSIGNMENT_RE = /(SIFI_AGENT_HOST_SECRET|GROQ_API_KEY|LLM_API_KEY|TELEGRAM_BOT_TOKEN|SESSION_SIGNING_SECRET|CHANNEL_CREDENTIALS_KEY|POSTGRES_PASSWORD|REDIS_PASSWORD|SIFI_ENROLL_TOKEN)\s*[=:]\s*\S+/gi;
@@ -32,7 +36,7 @@ export function redactContextText(value: string, limit = 600): string {
 }
 
 export function sanitizeHostContext(value: unknown, depth = 0): unknown {
-  if (depth >= 4) return "[pruned]";
+  if (depth >= 7) return "[pruned]";
   if (Array.isArray(value)) {
     return value.slice(0, 20).map((item) =>
       typeof item === "string" ? redactContextText(item, 300) : sanitizeHostContext(item, depth + 1)
@@ -51,6 +55,116 @@ export function sanitizeHostContext(value: unknown, depth = 0): unknown {
   }
   if (typeof value === "string") return redactContextText(value);
   return value;
+}
+
+type HostSnapshot = {
+  host_id?: unknown;
+  host_uid?: unknown;
+  hostname?: unknown;
+  os_name?: unknown;
+  os_version?: unknown;
+  agent_version?: unknown;
+  probe_json?: unknown;
+  last_heartbeat_at?: unknown;
+  last_probe_at?: unknown;
+};
+
+function asText(value: unknown, limit = 160): string {
+  return typeof value === "string" ? value.trim().slice(0, limit) : "";
+}
+
+function asObject(value: unknown): Record<string, unknown> {
+  if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+function heartbeatStatus(value: unknown): string {
+  const raw = asText(value, 64);
+  if (!raw) return "no heartbeat recorded";
+  const timestamp = Date.parse(raw);
+  if (Number.isNaN(timestamp)) return `heartbeat at ${raw}`;
+  const ageMs = Math.max(0, Date.now() - timestamp);
+  const state = ageMs <= 120000 ? "online" : ageMs <= 600000 ? "stale" : "offline";
+  return `${state} (last heartbeat ${raw})`;
+}
+
+function activeUnits(probe: Record<string, unknown>): string {
+  const systemd = asObject(probe.systemd);
+  const allowlisted = Array.isArray(systemd.allowlisted_units) ? systemd.allowlisted_units : [];
+  const active: string[] = [];
+  for (const entry of allowlisted) {
+    const unit = asObject(entry);
+    const name = asText(unit.unit, 80);
+    const state = asText(unit.active, 32).toLowerCase();
+    if (name && state === "active") active.push(name);
+  }
+  if (active.length) return active.slice(0, 10).join(", ");
+  const running = Array.isArray(systemd.running_units)
+    ? systemd.running_units.map((u) => asText(u, 80)).filter(Boolean)
+    : [];
+  return running.length ? running.slice(0, 10).join(", ") : "none reported";
+}
+
+function openFindings(probe: Record<string, unknown>): { openHighCount: number; titles: string[] } {
+  const security = asObject(probe.security);
+  const findings = Array.isArray(security.findings) ? security.findings : [];
+  const resolvedRe = /^(resolved|remediated|closed|suppressed|fixed)$/i;
+  let openHighCount = 0;
+  const titles: string[] = [];
+  for (const entry of findings) {
+    const finding = asObject(entry);
+    const severity = asText(finding.severity, 20).toLowerCase();
+    const status = asText(finding.remediation_status, 40).toLowerCase();
+    const isOpen = !resolvedRe.test(status);
+    if (isOpen && (severity === "critical" || severity === "high")) {
+      openHighCount += 1;
+      const title = asText(finding.title, 160);
+      if (title) titles.push(`[${severity}] ${title}`);
+    }
+  }
+  return { openHighCount, titles: titles.slice(0, 6) };
+}
+
+export function formatHostSummary(hosts: unknown[]): string {
+  if (!hosts.length) return "No enrolled hosts are currently reporting.";
+  return hosts
+    .map((entry) => {
+      const host = asObject(entry) as HostSnapshot;
+      const probe = asObject(host.probe_json);
+      const os = asObject(probe.os);
+      const security = asObject(probe.security);
+      const hostname = asText(host.hostname, 120) || "unknown";
+      const hostId = asText(host.host_id, 80) || asText(host.host_uid, 80) || "unknown";
+      const osLabel =
+        asText(os.pretty_name, 120) ||
+        [asText(os.name, 60), asText(os.version_id, 60) || asText(host.os_version, 60)].filter(Boolean).join(" ") ||
+        "unknown";
+      const kernel = asText(os.kernel, 80) || "unknown";
+      const firewall = asText(security.firewall, 40) || "unknown";
+      const posture = asText(security.posture, 40);
+      const findings = openFindings(probe);
+      const lines = [
+        `- hostname: ${hostname}; host_id: ${hostId}`,
+        `- OS/kernel: ${osLabel} / ${kernel}`,
+        `- heartbeat status: ${heartbeatStatus(host.last_heartbeat_at)}`,
+        `- active units: ${activeUnits(probe)}`,
+        `- firewall: ${firewall}${posture ? ` (posture: ${posture})` : ""}`,
+        `- open high/critical findings: ${findings.openHighCount}`,
+      ];
+      if (findings.titles.length) lines.push(`- high/critical details: ${findings.titles.join("; ")}`);
+      const agentVersion = asText(host.agent_version, 40);
+      if (agentVersion) lines.push(`- agent version: ${agentVersion}`);
+      return `Host ${hostname} (${hostId}):\n${lines.join("\n")}`;
+    })
+    .join("\n\n");
 }
 
 function asyncRoute(handler: (req: TenantRequest, res: Response) => Promise<unknown>) {
@@ -172,7 +286,8 @@ async function loadChatContext(
     await client.query("BEGIN");
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
     const hostResult = await client.query(
-      `SELECT hostname, host_uid, os_name, os_version, agent_version, probe_json, last_heartbeat_at
+      `SELECT id AS host_id, hostname, host_uid, os_name, os_version, agent_version, probe_json,
+              last_heartbeat_at, last_probe_at
        FROM public.tenant_hosts
        WHERE tenant_id = $1::uuid AND revoked_at IS NULL
        ORDER BY last_heartbeat_at DESC NULLS LAST
@@ -271,8 +386,9 @@ export function createChatRouter(deps: {
     const externalUserId = webIdentity(tenantId);
     const context = await loadChatContext(activeDb, tenantId, externalUserId);
     const hostContextBlock = context.hosts.length
-      ? `\n\nRead-only tenant host/probe context:\n${JSON.stringify(context.hosts)}`
-      : "\n\nRead-only tenant host/probe context: none available.";
+      ? "\n\nLIVE READ-ONLY TENANT HOST/PROBE SNAPSHOT (authoritative; answer directly from these values):\n" +
+        `${formatHostSummary(context.hosts)}\n\nSanitized probe JSON:\n${JSON.stringify(context.hosts)}`
+      : "\n\nLIVE READ-ONLY TENANT HOST/PROBE SNAPSHOT: no enrolled hosts are currently reporting.";
     const messages: ChatTurn[] = [
       { role: "system", content: READ_ONLY_SYSTEM_PROMPT + hostContextBlock },
       ...context.history,

@@ -5,13 +5,59 @@ const { createChatRouter, redactContextText, sanitizeHostContext } = require("..
 
 const TENANT = "2260b103-384b-490e-8fec-75a50f797fdd";
 const CONNECTION = "33333333-3333-4333-8333-333333333333";
+const HOST_ID = "77777777-7777-4777-8777-777777777777";
 const SECRET = "SIFI_AGENT_HOST_SECRET=supersecretvalue123";
 const HOST_TOKEN = "sifi_host_abcdef1234567890";
 
+function enrolledHost() {
+  return {
+    host_id: HOST_ID,
+    host_uid: "host-uid-ubuntu-01",
+    hostname: "sifi-prod-01",
+    os_name: "Ubuntu",
+    os_version: "26.04.1 LTS",
+    agent_version: "0.2.0",
+    last_heartbeat_at: new Date().toISOString(),
+    "agent.env": SECRET,
+    probe_json: {
+      os: {
+        pretty_name: "Ubuntu 26.04.1 LTS",
+        name: "Ubuntu",
+        version_id: "26.04.1 LTS",
+        kernel: "6.14.0-37-generic",
+        id: "ubuntu",
+        arch: "x86_64",
+      },
+      systemd: {
+        allowlisted_units: [
+          { unit: "ssh.service", active: "active" },
+          { unit: "nginx.service", active: "active" },
+          { unit: "sifi-agent.service", active: "active" },
+          { unit: "legacy.service", active: "inactive" },
+        ],
+        running_units: ["ssh.service", "nginx.service", "sifi-agent.service"],
+        failed_units: [],
+      },
+      security: {
+        posture: "hardened",
+        firewall: "ufw active",
+        findings: [
+          { severity: "high", title: "SSH root login permitted", remediation_status: "manual", evidence: [SECRET] },
+          { severity: "critical", title: "Unpatched kernel package", remediation_status: "open" },
+          { severity: "low", title: "Verbose service banner", remediation_status: "open" },
+        ],
+      },
+      note: `${SECRET}; ${HOST_TOKEN}`,
+    },
+  };
+}
+
 function makeDb(hostRows = []) {
   const inserts = [];
+  const queries = [];
   const handler = async (sql, params = []) => {
     const query = String(sql);
+    queries.push(query);
     if (query.includes("FROM public.channel_connections")) {
       return { rows: [{ id: CONNECTION }] };
     }
@@ -29,6 +75,7 @@ function makeDb(hostRows = []) {
   };
   return {
     inserts,
+    queries,
     query: handler,
     connect: async () => ({ query: handler, release: () => undefined }),
   };
@@ -45,6 +92,37 @@ function sseResponse(chunks) {
     }),
     { status: 200, headers: { "Content-Type": "text/event-stream" } }
   );
+}
+
+function groqStubAnsweringFromSystem(answerForSystem) {
+  const captured = { body: null };
+  global.fetch = async (_url, init) => {
+    captured.body = JSON.parse(init.body);
+    const system = captured.body.messages.find((m) => m.role === "system").content;
+    const answer = answerForSystem(system);
+    const chunks = answer.match(/.{1,24}/g) || [answer];
+    return sseResponse([
+      ...chunks.map((content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`),
+      "data: [DONE]\n\n",
+    ]);
+  };
+  return captured;
+}
+
+function readSseDeltas(body) {
+  return body
+    .split("\n\n")
+    .filter(Boolean)
+    .map((frame) => {
+      const dataLine = frame.split("\n").find((line) => line.startsWith("data:"));
+      if (!dataLine) return "";
+      try {
+        return JSON.parse(dataLine.slice(5).trim()).delta || "";
+      } catch {
+        return "";
+      }
+    })
+    .join("");
 }
 
 async function startRouter(db) {
@@ -195,6 +273,87 @@ test("POST /api/chat returns 503 when GROQ_API_KEY is missing", async () => {
     const body = await res.json();
     assert.equal(body.error, "groq_unavailable");
     assert.equal(called, false);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("OS question is deterministically grounded in injected Ubuntu 26.04.1 LTS / kernel probe snapshot", async () => {
+  delete process.env.GROQ_MODEL;
+  delete process.env.GROQ_BASE_URL;
+  process.env.GROQ_API_KEY = "test-groq-key";
+  const expected = "Ubuntu 26.04.1 LTS (kernel 6.14.0-37-generic) on sifi-prod-01.";
+  const captured = groqStubAnsweringFromSystem((system) =>
+    system.includes("Ubuntu 26.04.1 LTS / 6.14.0-37-generic") && system.includes(`host_id: ${HOST_ID}`)
+      ? expected
+      : "I do not have server awareness."
+  );
+  const db = makeDb([enrolledHost()]);
+  const srv = await startRouter(db);
+  try {
+    const res = await nativeFetch(`${srv.base}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "What OS does the enrolled server run on?" }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(readSseDeltas(await res.text()), expected);
+    const system = captured.body.messages.find((m) => m.role === "system").content;
+    assert.match(db.queries.find((q) => q.includes("FROM public.tenant_hosts")) || "", /id AS host_id/);
+    assert.match(system, /hostname: sifi-prod-01; host_id: 77777777-7777-4777-8777-777777777777/);
+    assert.match(system, /OS\/kernel: Ubuntu 26\.04\.1 LTS \/ 6\.14\.0-37-generic/);
+    assert.match(system, /heartbeat status: online/);
+    assert.match(system, /active units: ssh\.service, nginx\.service, sifi-agent\.service/);
+    assert.match(system, /firewall: ufw active \(posture: hardened\)/);
+    assert.match(system, /open high\/critical findings: 2/);
+    assert.match(system, /\[high\] SSH root login permitted/);
+    assert.match(system, /\[critical\] Unpatched kernel package/);
+    assert.match(system, /answer directly from these values/);
+    assert.match(system, /quoting exact values/);
+    assert.match(system, /never claim you have no server awareness/);
+    assert.equal(captured.body.tools, undefined);
+    assert.ok(!system.includes("supersecretvalue123"));
+    assert.ok(!system.includes("sifi_host_abcdef1234567890"));
+    assert.ok(!system.includes("agent.env\":"));
+    assert.equal(db.inserts.length, 1);
+    assert.equal(db.inserts[0][4], expected);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("identity question states read-only boundary AND enrolled host summary without generic blurb", async () => {
+  delete process.env.GROQ_MODEL;
+  process.env.GROQ_API_KEY = "test-groq-key";
+  const expected =
+    "I am SIFI, a read-only advisory assistant. Enrolled host sifi-prod-01 (host_id 77777777-7777-4777-8777-777777777777) " +
+    "runs Ubuntu 26.04.1 LTS / 6.14.0-37-generic, heartbeat online, firewall ufw active, 2 open high/critical findings.";
+  const captured = groqStubAnsweringFromSystem((system) =>
+    /read-only advisory/i.test(system) &&
+    system.includes(`host_id: ${HOST_ID}`) &&
+    system.includes("Ubuntu 26.04.1 LTS / 6.14.0-37-generic") &&
+    system.includes("heartbeat status: online") &&
+    system.includes("firewall: ufw active") &&
+    system.includes("open high/critical findings: 2") &&
+    system.includes("never answer with a detached generic blurb")
+      ? expected
+      : "I am a generic assistant with no server awareness."
+  );
+  const srv = await startRouter(makeDb([enrolledHost()]));
+  try {
+    const res = await nativeFetch(`${srv.base}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "What are you?" }),
+    });
+    assert.equal(res.status, 200);
+    const answer = readSseDeltas(await res.text());
+    assert.equal(answer, expected);
+    assert.ok(!answer.includes("generic assistant"));
+    const system = captured.body.messages.find((m) => m.role === "system").content;
+    assert.match(system, /read-only advisory boundary AND the currently enrolled tenant host summary/);
+    assert.match(system, /never answer with a detached generic blurb/);
+    assert.ok(!system.includes("supersecretvalue123"));
   } finally {
     await srv.close();
   }

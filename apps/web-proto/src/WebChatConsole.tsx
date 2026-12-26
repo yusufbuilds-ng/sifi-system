@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 export type WebChatConsoleProps = {
   token: string;
@@ -59,6 +59,158 @@ function parseSseFrame(frame: string): { event: string; data: string } | null {
   }
   if (!data.length) return null;
   return { event, data: data.join("\n") };
+}
+
+const INLINE_TOKEN_RE = /(\*\*(.+?)\*\*|`([^`]+)`|\*([^*\n]+)\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
+const UNORDERED_RE = /^\s*[-*+]\s+(.+)$/;
+const ORDERED_RE = /^\s*\d+[.)]\s+(.+)$/;
+const HEADING_RE = /^\s*(#{1,4})\s+(.+)$/;
+const QUOTE_RE = /^\s*>\s?(.*)$/;
+
+function balanceInlineMarkers(content: string): string {
+  const withoutBullets = content.replace(/^\s*[-*+]\s+/gm, "");
+  const boldMarkers = (withoutBullets.match(/\*\*/g) || []).length;
+  if (boldMarkers % 2 === 1) return `${content}**`;
+  const italicMarkers = (withoutBullets.replace(/\*\*/g, "").match(/\*/g) || []).length;
+  return italicMarkers % 2 === 1 ? `${content}*` : content;
+}
+
+function renderInline(text: string, depth = 0): ReactNode[] {
+  if (depth > 2) return [text];
+  const nodes: ReactNode[] = [];
+  let last = 0;
+  INLINE_TOKEN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = INLINE_TOKEN_RE.exec(text)) !== null) {
+    if (match.index > last) nodes.push(text.slice(last, match.index));
+    const key = `in-${match.index}-${depth}`;
+    if (match[2] !== undefined) {
+      nodes.push(<strong key={key} className="font-semibold text-slate-900">{renderInline(match[2], depth + 1)}</strong>);
+    } else if (match[3] !== undefined) {
+      nodes.push(<code key={key} className="rounded-sm bg-slate-100 px-1 py-0.5 font-mono text-[12px] text-slate-800">{match[3]}</code>);
+    } else if (match[4] !== undefined) {
+      nodes.push(<em key={key} className="italic">{renderInline(match[4], depth + 1)}</em>);
+    } else if (match[5] !== undefined && match[6] !== undefined) {
+      nodes.push(
+        <a key={key} href={match[6]} target="_blank" rel="noopener noreferrer" className="font-medium text-slate-900 underline underline-offset-2">
+          {renderInline(match[5], depth + 1)}
+        </a>
+      );
+    }
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) nodes.push(text.slice(last));
+  return nodes;
+}
+
+function MarkdownContent({ content, degraded = false }: { content: string; degraded?: boolean }) {
+  const lines = balanceInlineMarkers(content.replace(/\r\n/g, "\n")).split("\n");
+  const blocks: ReactNode[] = [];
+  let i = 0;
+  let key = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+    if (line.trimStart().startsWith("```")) {
+      const code: string[] = [];
+      i++;
+      while (i < lines.length && !lines[i].trimStart().startsWith("```")) {
+        code.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      blocks.push(
+        <pre key={`b-${key++}`} className="overflow-x-auto rounded-sm border border-slate-200 bg-slate-50 p-2 font-mono text-xs leading-relaxed text-slate-800">
+          <code>{code.join("\n")}</code>
+        </pre>
+      );
+      continue;
+    }
+    const heading = line.match(HEADING_RE);
+    if (heading) {
+      const Tag = heading[1].length <= 2 ? "h4" : "h5";
+      blocks.push(
+        <Tag key={`b-${key++}`} className={`font-display font-semibold tracking-tight ${degraded ? "text-rose-950" : "text-slate-900"} ${Tag === "h4" ? "text-sm" : "text-[13px]"}`}>
+          {renderInline(heading[2])}
+        </Tag>
+      );
+      i++;
+      continue;
+    }
+    const quote = line.match(QUOTE_RE);
+    if (quote) {
+      const quoted: string[] = [];
+      while (i < lines.length) {
+        const q = lines[i].match(QUOTE_RE);
+        if (!q) break;
+        quoted.push(q[1]);
+        i++;
+      }
+      blocks.push(
+        <blockquote key={`b-${key++}`} className="border-l-2 border-slate-300 pl-3 text-slate-600">
+          {quoted.map((q, idx) => <p key={idx}>{renderInline(q)}</p>)}
+        </blockquote>
+      );
+      continue;
+    }
+    const ul = line.match(UNORDERED_RE);
+    if (ul) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const m = lines[i].match(UNORDERED_RE);
+        if (!m) break;
+        items.push(m[1]);
+        i++;
+      }
+      blocks.push(
+        <ul key={`b-${key++}`} className="list-disc space-y-1 pl-5 marker:text-slate-400">
+          {items.map((item, idx) => <li key={idx} className="pl-0.5">{renderInline(item)}</li>)}
+        </ul>
+      );
+      continue;
+    }
+    const ol = line.match(ORDERED_RE);
+    if (ol) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const m = lines[i].match(ORDERED_RE);
+        if (!m) break;
+        items.push(m[1]);
+        i++;
+      }
+      blocks.push(
+        <ol key={`b-${key++}`} className="list-decimal space-y-1 pl-5 marker:text-slate-400">
+          {items.map((item, idx) => <li key={idx} className="pl-0.5">{renderInline(item)}</li>)}
+        </ol>
+      );
+      continue;
+    }
+    const paragraph: string[] = [];
+    while (i < lines.length) {
+      const current = lines[i];
+      if (
+        !current.trim() ||
+        HEADING_RE.test(current) ||
+        QUOTE_RE.test(current) ||
+        UNORDERED_RE.test(current) ||
+        ORDERED_RE.test(current) ||
+        current.trimStart().startsWith("```")
+      ) {
+        break;
+      }
+      paragraph.push(current);
+      i++;
+    }
+    blocks.push(
+      <p key={`b-${key++}`} className="whitespace-pre-wrap break-words">
+        {paragraph.map((p, idx) => <span key={idx}>{idx > 0 && <br />}{renderInline(p)}</span>)}
+      </p>
+    );
+  }
+  return <div className="space-y-2 text-sm leading-relaxed">{blocks}</div>;
 }
 
 export function WebChatConsole({
@@ -291,15 +443,15 @@ export function WebChatConsole({
                   {m.created_at && <span className="text-[10px] text-slate-400">{formatTimestamp(m.created_at)}</span>}
                 </div>
                 <div
-                  className={`rounded-2xl px-3.5 py-2.5 text-sm shadow-xs ${
+                  className={`rounded-md px-3.5 py-2.5 text-sm shadow-xs ${
                     isUser
-                      ? "rounded-tr-sm bg-slate-900 text-white"
+                      ? "rounded-tr-none bg-slate-900 text-white"
                       : degraded
-                        ? "rounded-tl-sm border border-rose-200 bg-rose-50 text-rose-900"
-                        : "rounded-tl-sm border border-slate-200 bg-white text-slate-800"
+                        ? "rounded-tl-none border border-rose-200 bg-rose-50 text-rose-900"
+                        : "rounded-tl-none border border-slate-200 bg-white text-slate-900"
                   }`}
                 >
-                  <p className="whitespace-pre-wrap break-words">{m.content}</p>
+                  {isUser ? <p className="whitespace-pre-wrap break-words">{m.content}</p> : <MarkdownContent content={m.content} degraded={degraded} />}
                 </div>
                 {degraded && (
                   <div className="mt-1.5 flex items-center gap-2 px-1 text-xs text-rose-600">
@@ -324,7 +476,7 @@ export function WebChatConsole({
             <>
               <div className="ml-auto flex max-w-[88%] flex-col items-end">
                 <div className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-slate-500">You</div>
-                <div className="rounded-2xl rounded-tr-sm bg-slate-900 px-3.5 py-2.5 text-sm text-white shadow-xs">
+                <div className="rounded-md rounded-tr-none bg-slate-900 px-3.5 py-2.5 text-sm text-white shadow-xs">
                   <p className="whitespace-pre-wrap break-words">{activeTurn.text}</p>
                   {activeTurn.phase === "connecting" && <span className="mt-1 block text-[10px] text-slate-300">Sending…</span>}
                 </div>
@@ -339,10 +491,10 @@ export function WebChatConsole({
                   {activeTurn.phase === "streaming" && <span className="text-[10px] text-slate-400">Streaming…</span>}
                 </div>
                 <div
-                  className={`rounded-2xl rounded-tl-sm border px-3.5 py-2.5 text-sm shadow-xs ${
+                  className={`rounded-md rounded-tl-none border px-3.5 py-2.5 text-sm shadow-xs ${
                     activeTurn.phase === "error"
                       ? "border-rose-200 bg-rose-50 text-rose-900"
-                      : "border-slate-200 bg-white text-slate-800"
+                      : "border-slate-200 bg-white text-slate-900"
                   }`}
                 >
                   {activeTurn.phase === "connecting" ? (
@@ -352,10 +504,7 @@ export function WebChatConsole({
                       <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-slate-400 [animation-delay:300ms]" />
                     </span>
                   ) : (
-                    <p className="whitespace-pre-wrap break-words">
-                      {activeTurn.reply}
-                      {activeTurn.phase === "streaming" && <span className="ml-0.5 inline-block h-3.5 w-1 animate-pulse bg-slate-400 align-middle" />}
-                    </p>
+                    <MarkdownContent content={activeTurn.reply} degraded={activeTurn.phase === "error"} />
                   )}
                 </div>
                 {activeTurn.phase === "error" && (
