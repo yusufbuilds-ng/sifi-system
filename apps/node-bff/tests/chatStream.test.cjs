@@ -55,9 +55,20 @@ function enrolledHost() {
 function makeDb(hostRows = []) {
   const inserts = [];
   const queries = [];
+  let scopedTenant = null;
   const handler = async (sql, params = []) => {
     const query = String(sql);
     queries.push(query);
+    if (query.startsWith("SELECT set_config('app.tenant_id'")) {
+      scopedTenant = String(params[0]);
+      return { rows: [] };
+    }
+    if (
+      / (FROM|INTO|UPDATE) public\.(channel_connections|tenant_hosts|chat_history)\b/.test(query) &&
+      scopedTenant !== TENANT
+    ) {
+      throw new Error("row-level security violation: current_tenant_id() is not set");
+    }
     if (query.includes("FROM public.channel_connections")) {
       return { rows: [{ id: CONNECTION }] };
     }
@@ -396,6 +407,32 @@ test("mid-stream upstream failure emits partial batched delta, generic error, an
     assert.ok(!body.includes("leaked upstream reset"));
     assert.ok(!body.includes("supersecretvalue123"));
     assert.equal(db.inserts.length, 0);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("channel resolution sets app.tenant_id before channel_connections RLS queries", async () => {
+  delete process.env.GROQ_MODEL;
+  process.env.GROQ_API_KEY = "test-groq-key";
+  groqStubAnsweringFromSystem(() => "Scoped reply.");
+  const db = makeDb();
+  const srv = await startRouter(db);
+  try {
+    const res = await nativeFetch(`${srv.base}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "hello" }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(readSseDeltas(await res.text()), "Scoped reply.");
+    const channelIndex = db.queries.findIndex((q) => q.includes("FROM public.channel_connections"));
+    const scopeIndex = db.queries.findIndex((q) => q.startsWith("SELECT set_config('app.tenant_id'"));
+    assert.ok(channelIndex > 0);
+    assert.ok(scopeIndex >= 0 && scopeIndex < channelIndex);
+    const messagesRes = await nativeFetch(`${srv.base}/api/chat/messages`);
+    assert.equal(messagesRes.status, 200);
+    assert.deepEqual(await messagesRes.json(), { messages: [] });
   } finally {
     await srv.close();
   }

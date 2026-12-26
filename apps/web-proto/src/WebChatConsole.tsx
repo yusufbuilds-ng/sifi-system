@@ -37,7 +37,7 @@ const MAX_POLL_MS = 15000;
 const BACKOFF_FACTOR = 1.6;
 const FLUSH_INTERVAL_MS = 70;
 const DEGRADED_RE = /temporarily unavailable \(([a-z_]+)\)/i;
-const DROPPED_STREAM_MESSAGE = "Response stream dropped. Please retry.";
+const DROPPED_STREAM_MESSAGE = "Response interrupted. You can retry.";
 
 function messagesSignature(messages: unknown): string {
   if (!Array.isArray(messages)) return "";
@@ -150,7 +150,7 @@ const MarkdownContent = memo(function MarkdownContent({ content, degraded = fals
     if (heading) {
       const Tag = heading[1].length <= 2 ? "h4" : "h5";
       blocks.push(
-        <Tag key={`b-${key++}`} className={`font-display font-semibold tracking-tight ${degraded ? "text-rose-950" : "text-slate-900"} ${Tag === "h4" ? "text-sm" : "text-[13px]"}`}>
+        <Tag key={`b-${key++}`} className={`font-display font-semibold tracking-tight ${degraded ? "text-slate-700" : "text-slate-900"} ${Tag === "h4" ? "text-sm" : "text-[13px]"}`}>
           {renderInline(heading[2])}
         </Tag>
       );
@@ -292,7 +292,7 @@ export function WebChatConsole({
       }
       if (!res.ok) {
         reportRef.current("pollMessages http", `status=${res.status}`);
-        setSyncError("Connection interrupted. Retrying automatically.");
+        setSyncError("Reconnecting…");
         return false;
       }
       const data = await res.json();
@@ -310,7 +310,7 @@ export function WebChatConsole({
     } catch (err) {
       if (mountedRef.current) {
         reportRef.current("pollMessages", err);
-        setSyncError("Connection interrupted. Retrying automatically.");
+        setSyncError("Reconnecting…");
       }
       return false;
     } finally {
@@ -389,7 +389,7 @@ export function WebChatConsole({
         reportRef.current("sendChat http", `status=${res.status}`);
         setSendError({
           text: bodyText,
-          message: "We couldn't deliver your message right now.",
+          message: "Message not delivered. Retry when ready.",
         });
         return;
       }
@@ -459,7 +459,7 @@ export function WebChatConsole({
         reportRef.current("sendChat", err);
         if (!accumulated) {
           deliveryFailed = true;
-          setSendError({ text: bodyText, message: "Network error while sending your message." });
+          setSendError({ text: bodyText, message: "Connection interrupted. Retry when ready." });
         } else {
           streamFailed = true;
           setActiveTurn({ text: bodyText, reply: accumulated, phase: "error", message: DROPPED_STREAM_MESSAGE });
@@ -490,22 +490,21 @@ export function WebChatConsole({
           <p className="mt-1 text-xs text-slate-500">Ask Sifi about your workspace and enrolled servers.</p>
         </div>
         <span className="inline-flex items-center gap-1.5 rounded-sm border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-medium text-slate-600">
-          <span className={`h-1.5 w-1.5 rounded-full ${backingOff ? "bg-amber-500" : "bg-emerald-500"}`} />
-          {backingOff ? "Reconnecting" : "Live"}
+          <span className={`h-1.5 w-1.5 rounded-full ${backingOff || invalidIdentity || sendError ? "bg-slate-400" : "bg-emerald-500"}`} />
+          {invalidIdentity ? "Signed out" : backingOff || syncError || sendError ? "Reconnecting" : "Live"}
         </span>
       </div>
 
       {invalidIdentity && (
-        <div role="alert" className="mx-5 mt-4 rounded-sm border border-rose-200 bg-rose-50/70 px-4 py-3">
-          <p className="text-xs font-semibold text-rose-800">Session expired</p>
-          <p className="mt-0.5 text-xs text-rose-700">Your session is invalid or has expired. Please sign in again.</p>
-        </div>
+        <p role="status" className="mx-5 mt-3 text-[11px] text-slate-500">
+          Session expired. Please sign in again.
+        </p>
       )}
 
       {syncError && !invalidIdentity && (
-        <div role="status" className="mx-5 mt-4 rounded-sm border border-amber-200/80 bg-amber-50/60 px-4 py-2.5 text-xs text-amber-900">
+        <div role="status" className="mx-5 mt-3 flex items-center gap-2 text-[11px] text-slate-500">
           <span>{syncError}</span>
-          <button type="button" onClick={() => void pollMessages()} className="ml-3 font-medium underline underline-offset-2">Retry now</button>
+          <button type="button" onClick={() => void pollMessages()} className="underline underline-offset-2">Retry</button>
         </div>
       )}
 
@@ -537,14 +536,14 @@ export function WebChatConsole({
                     isUser
                       ? "rounded-tr-none bg-slate-900 text-white"
                       : degraded
-                        ? "rounded-tl-none border border-rose-200 bg-rose-50 text-rose-900"
+                        ? "rounded-tl-none border border-slate-200 bg-slate-50 text-slate-700"
                         : "rounded-tl-none border border-slate-200 bg-white text-slate-900"
                   }`}
                 >
                   {isUser ? <p className="whitespace-pre-wrap break-words">{m.content}</p> : <MarkdownContent content={m.content} degraded={degraded} />}
                 </div>
                 {degraded && (
-                  <div className="mt-1.5 flex items-center gap-2 px-1 text-xs text-rose-600">
+                  <div className="mt-1.5 flex items-center gap-2 px-1 text-[11px] text-slate-500">
                     <span>Response temporarily unavailable.</span>
                     <button
                       type="button"
@@ -552,9 +551,9 @@ export function WebChatConsole({
                         const prior = [...messages].reverse().find((entry) => entry.role === "user" && entry.job_id === m.job_id);
                         if (prior?.content) void submit(prior.content);
                       }}
-                      className="rounded-sm border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-800"
+                      className="underline underline-offset-2"
                     >
-                      Retry turn
+                      Retry
                     </button>
                   </div>
                 )}
@@ -583,7 +582,7 @@ export function WebChatConsole({
                 <div
                   className={`rounded-md rounded-tl-none border px-3.5 py-2.5 text-sm shadow-xs ${
                     activeTurn.phase === "error"
-                      ? "border-rose-200 bg-rose-50 text-rose-900"
+                      ? "border-slate-200 bg-slate-50 text-slate-700"
                       : "border-slate-200 bg-white text-slate-900"
                   }`}
                 >
@@ -598,13 +597,13 @@ export function WebChatConsole({
                   )}
                 </div>
                 {activeTurn.phase === "error" && (
-                  <div className="mt-1.5 flex flex-wrap items-center gap-2 px-1 text-xs text-rose-600">
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2 px-1 text-[11px] text-slate-500">
                     <span>{activeTurn.message || DROPPED_STREAM_MESSAGE}</span>
                     <button
                       type="button"
                       disabled={chatBusy}
                       onClick={() => void submit(activeTurn.text)}
-                      className="rounded-sm border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-800 disabled:opacity-45"
+                      className="underline underline-offset-2 disabled:opacity-45"
                     >
                       Retry
                     </button>
@@ -615,8 +614,8 @@ export function WebChatConsole({
           )}
         </div>
 
-        {sendError && (
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-sm border border-rose-200 bg-rose-50/60 px-3 py-2 text-xs text-rose-800">
+        {sendError && !invalidIdentity && (
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
             <span>{sendError.message}</span>
             <button
               type="button"
@@ -625,7 +624,7 @@ export function WebChatConsole({
                 setSendError(null);
                 void submit(text);
               }}
-              className="rounded-sm border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-800"
+              className="underline underline-offset-2"
             >
               Retry
             </button>

@@ -325,6 +325,25 @@ async function loadChatContext(
   }
 }
 
+async function resolveTenantWebChannel(
+  db: ChatQueryable,
+  tenantId: string
+): Promise<string | null> {
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+    const channelId = await resolveActiveWebChannelConnection(client, tenantId);
+    await client.query("COMMIT");
+    return channelId;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 async function persistChatTurns(
   db: ChatQueryable,
   tenantId: string,
@@ -378,7 +397,7 @@ export function createChatRouter(deps: {
       return;
     }
     const activeDb = db || getPool();
-    const channelId = await resolveActiveWebChannelConnection(activeDb, tenantId);
+    const channelId = await resolveTenantWebChannel(activeDb, tenantId);
     if (!channelId) {
       res.status(503).json({ ok: false, error: "web_chat_unavailable" });
       return;
