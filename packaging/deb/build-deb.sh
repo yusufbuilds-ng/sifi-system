@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DEB_DIR="$ROOT/packaging/deb"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.2.0}"
 ARCH="${ARCH:-amd64}"
 OUT_DIR="${OUT_DIR:-$ROOT/dist}"
 PKG_NAME="sifi_${VERSION}_${ARCH}"

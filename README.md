@@ -31,6 +31,16 @@ Store real values in a local .env file that stays untracked by Git.
 - OLLAMA_MODEL: Model tag used for generation (for example, qwen:latest).
 - LLM_TIMEOUT_SECONDS: Inference request timeout (defaulting around 60 seconds for local hardware).
 
+## Agent installation (v0.2.0-agent)
+
+Published release `v0.2.0-agent` ships `sifi_0.1.0_amd64.deb` with SHA-256 `64cac52ab5740d9ea3e23f673beb42b0c63307d79d2da2ce5d719d314d6bf2af`:
+
+  curl -fsSL https://github.com/yusufbuilds-ng/sifi-system/releases/download/v0.2.0-agent/sifi_0.1.0_amd64.deb -o /tmp/sifi_0.1.0_amd64.deb && echo '64cac52ab5740d9ea3e23f673beb42b0c63307d79d2da2ce5d719d314d6bf2af  /tmp/sifi_0.1.0_amd64.deb' | sha256sum -c - && sudo DEBIAN_FRONTEND=noninteractive dpkg -i /tmp/sifi_0.1.0_amd64.deb
+
+Then enroll with `sudo sifi-agent enroll`: it defaults to `https://sifi-system.onrender.com`, prompts hidden for the enrollment token, and starts `sifi.service` only after the BFF validates the token.
+
+Frontend Channels displays `VITE_SIFI_INSTALL_COMMAND` (see `apps/web-proto/.env.example` and `apps/web-proto/netlify.toml`); set that Netlify build env var if you publish a different signed package or checksum.
+
 ## Setup and Verification
 
 Start the stack:

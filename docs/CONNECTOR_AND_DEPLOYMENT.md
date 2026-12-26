@@ -54,6 +54,7 @@ Bounded concurrency of 4 keeps connector execution isolated from inbound LLM job
 ## Deployment notes
 
 - Use `packaging/install.sh` or the Debian scaffold. The compose file pins images, binds BFF/Postgres/Redis to loopback, and loads secrets from `0600 /etc/sifi/.env`.
+- For the published `v0.2.0-agent` agent package (`sifi_0.1.0_amd64.deb`, SHA-256 `64cac52ab5740d9ea3e23f673beb42b0c63307d79d2da2ce5d719d314d6bf2af`), use the checksum-verified `VITE_SIFI_INSTALL_COMMAND` in `apps/web-proto/.env.example`, then run `sudo sifi-agent enroll`.
 - `CONNECTOR_EXECUTOR` must point to a mounted, read-only copy of `packaging/connector/executor.mjs` inside the node-bff container. The self-host compose sets `/opt/sifi/packaging/connector/executor.mjs`.
 - Connectors do not receive Postgres credentials and never call Python directly. All decision points remain in Node BFF.
 - Migration `010_harden_ownership_rls.sql` must be applied before relying on tenant-cast RLS and append-only audit grants in production.

@@ -40,6 +40,8 @@ const CHANNEL_FLOOR: Record<ChannelKey, PlanKey> = {
 };
 
 const TOKEN_KEY = "sifi_session_token";
+const DEFAULT_SIFI_INSTALL_COMMAND =
+  "curl -fsSL https://github.com/yusufbuilds-ng/sifi-system/releases/download/v0.2.0-agent/sifi_0.1.0_amd64.deb -o /tmp/sifi_0.1.0_amd64.deb && echo '64cac52ab5740d9ea3e23f673beb42b0c63307d79d2da2ce5d719d314d6bf2af  /tmp/sifi_0.1.0_amd64.deb' | sha256sum -c - && sudo DEBIAN_FRONTEND=noninteractive dpkg -i /tmp/sifi_0.1.0_amd64.deb";
 
 function reportClientError(label: string, err: unknown): void {
   const raw = err instanceof Error ? err.message : String(err ?? "");
@@ -140,7 +142,7 @@ export function App() {
   }, []);
   const installCommand = useMemo(() => {
     const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
-    return (env?.VITE_SIFI_INSTALL_COMMAND || "").trim();
+    return (env?.VITE_SIFI_INSTALL_COMMAND || "").trim() || DEFAULT_SIFI_INSTALL_COMMAND;
   }, []);
 
   function clearAuthState() {
