@@ -39,16 +39,25 @@ def log(message: str) -> None:
     print(redact(message), flush=True)
 
 
-def api_request(base_url: str, path: str, token: str, method: str = "GET", body: dict | None = None):
+def api_request(base_url: str, path: str, token: str):
     url = base_url.rstrip("/") + path
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Authorization": f"Bearer {token}"}
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"}, method="GET")
     with urllib.request.urlopen(req, timeout=10) as resp:
         raw = resp.read().decode("utf-8")
         return resp.status, json.loads(raw) if raw else {}
+
+
+def post_chat(base_url: str, token: str, text: str):
+    url = base_url.rstrip("/") + "/api/chat"
+    data = json.dumps({"text": text}).encode("utf-8")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+    }
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.status, resp.headers.get("Content-Type") or "", resp.read().decode("utf-8")
 
 
 def start_webhook_listener(secret: str, port: int, host: str, results: dict):
@@ -120,15 +129,15 @@ def main() -> int:
         log(f"Webhook listener ready on http://{args.webhook_host}:{args.webhook_port} (set WEB_ACTION_WEBHOOK_URL externally)")
 
     try:
-        status, posted = api_request(base_url, "/api/chat", token, method="POST", body={"text": text})
+        status, content_type, sse = post_chat(base_url, token, text)
         log(f"POST /api/chat -> {status}")
-        if status != 202:
-            log(f"FAIL: expected 202, got {status}: {json.dumps(posted)}")
+        if status != 200 or "text/event-stream" not in content_type:
+            log(f"FAIL: expected 200 text/event-stream, got {status} {content_type}")
             return 1
-        job_id = str(posted.get("job_id") or "")
-        message_id = str(posted.get("message_id") or "")
-        channel_id = str(posted.get("channel_id") or "")
-        log(f"accepted job_id={job_id} channel_id={channel_id}")
+        if "event: error" in sse or "event: done" not in sse:
+            log("FAIL: chat stream did not complete cleanly")
+            return 1
+        log("accepted SSE stream event:done")
 
         for attempt in range(1, max(1, args.attempts) + 1):
             status, data = api_request(base_url, "/api/chat/messages", token)
@@ -136,13 +145,10 @@ def main() -> int:
                 log(f"FAIL: GET /api/chat/messages -> {status}")
                 return 1
             messages = data.get("messages") or []
-            matched = [
-                m for m in messages
-                if str(m.get("job_id") or "") in {job_id, message_id} and m.get("content") == text
-            ]
+            matched = [m for m in messages if m.get("content") == text]
             log(f"poll {attempt}/{args.attempts}: messages={len(messages)} matched={len(matched)}")
             if matched:
-                log(f"PASS: user turn persisted for job_id={job_id}")
+                log("PASS: user turn persisted")
                 if args.listen_webhook:
                     deadline = time.monotonic() + 1.5
                     while not results.get("received") and time.monotonic() < deadline:

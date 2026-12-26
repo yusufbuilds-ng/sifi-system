@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const express = require("express");
 const { createChatRouter, redactContextText, sanitizeHostContext } = require("../dist/chatRoutes.js");
+const { buildPgPoolConfig } = require("../dist/dbConfig.js");
 
 const TENANT = "2260b103-384b-490e-8fec-75a50f797fdd";
 const CONNECTION = "33333333-3333-4333-8333-333333333333";
@@ -409,6 +410,40 @@ test("mid-stream upstream failure emits partial batched delta, generic error, an
     assert.equal(db.inserts.length, 0);
   } finally {
     await srv.close();
+  }
+});
+
+test("chat DB pool uses SIFI_INGRESS_DB_USER for least-privilege sifi_node role", () => {
+  const backup = { ...process.env };
+  try {
+    delete process.env.DATABASE_URL;
+    process.env.POSTGRES_HOST = "db.internal";
+    process.env.POSTGRES_PORT = "5432";
+    process.env.SIFI_INGRESS_DB_USER = "sifi_node";
+    process.env.SIFI_INGRESS_DB_PASSWORD = "ingress-secret";
+    process.env.POSTGRES_USER = "postgres";
+    process.env.POSTGRES_PASSWORD = "admin-secret";
+    const config = buildPgPoolConfig({
+      userEnv: ["SIFI_INGRESS_DB_USER", "POSTGRES_USER", "PGUSER"],
+      passwordEnv: ["SIFI_INGRESS_DB_PASSWORD", "POSTGRES_PASSWORD", "PGPASSWORD"],
+      defaultDatabase: "sifi_db",
+    });
+    assert.equal(config.user, "sifi_node");
+    assert.equal(config.password, "ingress-secret");
+    assert.equal(config.database, "sifi_db");
+    process.env.POSTGRES_DB = "sifi_db";
+    const withDb = buildPgPoolConfig({
+      userEnv: ["SIFI_INGRESS_DB_USER", "POSTGRES_USER", "PGUSER"],
+      passwordEnv: ["SIFI_INGRESS_DB_PASSWORD", "POSTGRES_PASSWORD", "PGPASSWORD"],
+      defaultDatabase: "sifi_db",
+    });
+    assert.equal(withDb.database, "sifi_db");
+    assert.equal(withDb.user, "sifi_node");
+  } finally {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in backup)) delete process.env[key];
+    }
+    Object.assign(process.env, backup);
   }
 });
 

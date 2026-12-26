@@ -290,8 +290,9 @@ export function WebChatConsole({
         invalidRef.current();
         return false;
       }
-      if (!res.ok) {
-        reportRef.current("pollMessages http", `status=${res.status}`);
+      const contentType = res.headers.get("content-type") || "";
+      if (!res.ok || !contentType.includes("application/json")) {
+        reportRef.current("pollMessages response", `status=${res.status}`);
         setSyncError("Reconnecting…");
         return false;
       }
@@ -384,9 +385,10 @@ export function WebChatConsole({
         invalidRef.current();
         return;
       }
-      if (!res.ok || !res.body) {
+      const contentType = res.headers.get("content-type") || "";
+      if (!res.ok || !res.body || !contentType.includes("text/event-stream")) {
         deliveryFailed = true;
-        reportRef.current("sendChat http", `status=${res.status}`);
+        reportRef.current("sendChat response", `status=${res.status}`);
         setSendError({
           text: bodyText,
           message: "Message not delivered. Retry when ready.",

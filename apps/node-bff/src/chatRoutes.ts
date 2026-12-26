@@ -193,7 +193,7 @@ function getPool(): Pool {
     databaseEnv: ["POSTGRES_DB", "PGDATABASE"],
     userEnv: ["SIFI_INGRESS_DB_USER", "POSTGRES_USER", "PGUSER"],
     passwordEnv: ["SIFI_INGRESS_DB_PASSWORD", "POSTGRES_PASSWORD", "PGPASSWORD"],
-    defaultDatabase: "sifi",
+    defaultDatabase: "sifi_db",
   });
   return pool;
 }

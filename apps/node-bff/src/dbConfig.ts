@@ -65,7 +65,7 @@ export function buildPgPoolConfig(opts: DbPoolOptions = {}): PoolConfig {
 
   const host = hostEnv.map((k) => process.env[k]).find(hasValue);
   const portRaw = portEnv.map((k) => process.env[k]).find(hasValue);
-  const database = dbEnv.map((k) => process.env[k]).find(hasValue);
+  const database = dbEnv.map((k) => process.env[k]).find(hasValue) ?? opts.defaultDatabase;
   const user = userEnv.map((k) => process.env[k]).find(hasValue);
   const password = passEnv.map((k) => process.env[k]).find((v) => typeof v === "string" && v.length > 0);
 
