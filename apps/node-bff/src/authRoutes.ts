@@ -4,6 +4,7 @@ import { Pool } from "pg";
 import { signTenantSession } from "./tenantAuth.js";
 import { enforceAuthRateLimit } from "./enterpriseAuth.js";
 import { createPgPool } from "./dbConfig.js";
+import { safeErrorResponse } from "./httpSecurity.js";
 
 const PLAN_CAPS: Record<"starter" | "growth" | "scale", number> = {
   starter: 1,
@@ -94,41 +95,18 @@ authRouter.post("/api/auth/register", async (req, res) => {
 
     const user = userRes.rows[0];
     if (!user) {
-      console.error("[auth] register failed: missing user row after insert");
-      return res.status(500).json({ ok: false, error: "registration_failed", message: "Account creation failed. Please try again." });
+      safeErrorResponse(res, 500, "registration_failed", "missing user row after insert");
+      return;
     }
     const token = signTenantSession(tenantId);
     return res.status(201).json({ ok: true, token, tenant_id: tenantId, user: { id: user.id, email: user.email, role: user.role } });
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
-    const pg = err as { code?: string; constraint?: string; detail?: string; message?: string };
-    const code = typeof pg.code === "string" ? pg.code : undefined;
-    const constraint = typeof pg.constraint === "string" ? pg.constraint : undefined;
-    const detail = typeof pg.detail === "string" ? pg.detail : undefined;
-    console.error("[auth] register failed", { code, constraint, detail: detail ? "[redacted]" : undefined, message: pg.message || "unknown_error" });
-    if (code === "23505") {
-      // Unique violation: only treat email uniqueness as duplicate-email response.
-      if (constraint === "tenant_users_email_key" || (detail || "").includes("(email)=")) {
-        return res.status(409).json({ ok: false, error: "registration_unavailable", message: "Account could not be created. Use a different email or sign in." });
-      }
-      return res.status(409).json({ ok: false, error: "registration_conflict", message: "Account creation conflicted with existing data. Please try again." });
+    const pg = err as { code?: string };
+    if (pg.code === "23505") {
+      return res.status(409).json({ ok: false, error: "registration_unavailable", message: "Account could not be created. Use a different email or sign in." });
     }
-    if (code === "23514" || code === "23502" || code === "22P02") {
-      return res.status(400).json({ ok: false, error: "invalid_request", message: "Registration request was rejected by the database schema." });
-    }
-    if (code === "42P01" || code === "42703") {
-      return res.status(503).json({ ok: false, error: "registration_schema_error", message: "Registration is unavailable because the server database schema is incomplete." });
-    }
-    if (code === "42501") {
-      return res.status(503).json({ ok: false, error: "registration_permission_error", message: "Registration is unavailable due to a server database permission error." });
-    }
-    if (code === "28P01" || code === "3D000" || code === "28000") {
-      return res.status(503).json({ ok: false, error: "registration_db_auth_error", message: "Registration is unavailable due to a server database configuration error." });
-    }
-    if (code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "ETIMEDOUT" || code === "57P01" || code === "57P03") {
-      return res.status(503).json({ ok: false, error: "registration_db_unavailable", message: "Registration is temporarily unavailable because the database is unreachable." });
-    }
-    return res.status(500).json({ ok: false, error: "registration_failed", message: "Account could not be created due to a server error." });
+    safeErrorResponse(res, 500, "registration_failed", err);
   } finally {
     client.release();
   }

@@ -92,7 +92,7 @@ class GroqConfigAndFallbackTests(unittest.TestCase):
                 self.assertEqual(caught.exception.reason, expected)
                 self.assertNotIn(RAW_KEY, str(caught.exception))
 
-    def test_startup_warning_when_key_missing_and_health_flag(self):
+    def test_startup_warning_when_key_missing_and_opaque_health(self):
         warnings = []
         with patch.dict(os.environ, {"GROQ_API_KEY": "   "}, clear=True):
             with patch.object(core_main.logger, "warning", side_effect=warnings.append):
@@ -100,8 +100,7 @@ class GroqConfigAndFallbackTests(unittest.TestCase):
             self.assertEqual(len(warnings), 1)
             self.assertIn("GROQ_API_KEY_MISSING", warnings[0])
             self.assertNotIn(RAW_KEY, warnings[0])
-            health = asyncio.run(core_main.health())
-            self.assertFalse(health["groq_configured"])
+            self.assertEqual(asyncio.run(core_main.health()), {"ok": True})
 
         warnings.clear()
         with patch.dict(os.environ, {"GROQ_API_KEY": RAW_KEY}, clear=True):
@@ -109,7 +108,7 @@ class GroqConfigAndFallbackTests(unittest.TestCase):
                 core_main._warn_if_groq_missing()
             self.assertEqual(warnings, [])
             health = asyncio.run(core_main.health())
-            self.assertTrue(health["groq_configured"])
+            self.assertEqual(health, {"ok": True})
             self.assertNotIn(RAW_KEY, json.dumps(health))
 
     def _run_inbound_with_provider_error(self, reason):

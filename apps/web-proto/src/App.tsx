@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { WebChatConsole, type SessionMode } from "./WebChatConsole";
+import { useEffect, useMemo, useState } from "react";
+import { WebChatConsole } from "./WebChatConsole";
 
 type ChannelKey = "telegram" | "slack" | "discord";
 type PlanKey = "starter" | "growth" | "scale";
@@ -96,8 +96,6 @@ export function App() {
   const [showManualFallback, setShowManualFallback] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [sessionMode, setSessionMode] = useState<SessionMode>("bootstrap");
-  const [opaqueToken, setOpaqueToken] = useState("");
   const [toolRuns, setToolRuns] = useState<Array<{ id: string; tool_name: string; status: string; latency_ms?: number; created_at?: string }>>([]);
   const [memories, setMemories] = useState<Array<{ id: string; memory_key?: string; content: string; created_at?: string }>>([]);
   const [telemetryLoading, setTelemetryLoading] = useState(false);
@@ -120,29 +118,25 @@ export function App() {
   const [enrollmentTokens, setEnrollmentTokens] = useState<EnrollmentToken[]>([]);
   const [enrollmentTokensLoaded, setEnrollmentTokensLoaded] = useState(false);
   const [enrollmentTokensCanManageAll, setEnrollmentTokensCanManageAll] = useState(false);
+  const [tokenModalOpen, setTokenModalOpen] = useState(false);
   const [newTokenName, setNewTokenName] = useState("");
-  const [newTokenExpiresDays, setNewTokenExpiresDays] = useState("");
+  const [newTokenValidity, setNewTokenValidity] = useState<"30" | "60" | "90" | "never">("90");
   const [renamingTokenId, setRenamingTokenId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [revealedEnrollmentToken, setRevealedEnrollmentToken] = useState<{ token: string; enroll_command: string } | null>(null);
   const [tokenBusy, setTokenBusy] = useState(false);
 
   const activeCount = useMemo(() => Object.values(connected).filter(Boolean).length, [connected]);
-  const controlUrl = useMemo(() => (typeof window !== "undefined" ? window.location.origin : "<CONTROL_URL>"), []);
-  const nodeBffOrigin = useMemo(() => {
+  const enrollOrigin = useMemo(() => {
     const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
     const configured = (env?.VITE_NODE_BFF_ORIGIN || env?.VITE_API_ORIGIN || "").trim().replace(/\/+$/, "");
     if (configured) return configured;
-    if (typeof window !== "undefined" && window.location.port === "5173") return window.location.origin;
-    if (typeof window !== "undefined" && window.location.hostname.endsWith(".netlify.app")) return "<NODE_BFF_ORIGIN>";
-    return controlUrl;
-  }, [controlUrl]);
-  const enrollOrigin = nodeBffOrigin || controlUrl;
-  const chatToken = sessionMode === "opaque" ? opaqueToken.trim() : token;
-  const handleChatInvalidIdentity = useCallback(() => {
-    setOpaqueToken("");
-    setSessionMode("bootstrap");
-    setNotice("Opaque session rejected (401 invalid_identity). Switched back to bootstrap session.");
+    if (typeof window === "undefined") return "";
+    const apiProxyConfigured =
+      env?.VITE_API_PROXY === "true" ||
+      window.location.port === "5173" ||
+      !window.location.hostname.endsWith(".netlify.app");
+    return apiProxyConfigured ? window.location.origin : "";
   }, []);
 
   function clearAuthState() {
@@ -157,9 +151,8 @@ export function App() {
     setEnrollmentTokens([]);
     setEnrollmentTokensLoaded(false);
     setRevealedEnrollmentToken(null);
+    setTokenModalOpen(false);
     setConnectSession(null);
-    setOpaqueToken("");
-    setSessionMode("bootstrap");
   }
 
   async function loadPhase2(authToken: string) {
@@ -386,13 +379,12 @@ export function App() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
-      } catch (err) {
+      } catch {
         sessionStorage.removeItem(TOKEN_KEY);
         setToken("");
         setVerified(false);
         setIdentity(null);
-        const msg = err instanceof Error ? err.message : "network_error";
-        setNotice(`Could not reach the API (${endpoint}). ${msg}. Check that node-bff is running on 127.0.0.1:4000 and the Vite proxy is active.`);
+        setNotice("Could not reach the service. Check your connection and try again.");
         return;
       }
       const data = await res.json().catch(() => ({}));
@@ -406,23 +398,12 @@ export function App() {
         setVerified(false);
         setIdentity(null);
         const err = String(data?.error || "");
-        const serverMsg = typeof data?.message === "string" && data.message ? data.message : "";
-        const msg = serverMsg
-          ? serverMsg
-          : err === "invalid_credentials" ? "Invalid email or password."
-          : err === "registration_unavailable" ? "Account could not be created. Use a different email or sign in."
-          : err === "registration_conflict" ? "Account creation conflicted with existing data. Please try again."
-          : err === "registration_schema_error" ? "Registration failed because the server database schema is incomplete/mismatched."
-          : err === "registration_permission_error" ? "Registration failed due to a server database permission/RLS error."
-          : err === "registration_db_auth_error" ? "Registration failed due to server database configuration/authentication."
-          : err === "registration_db_unavailable" ? "Registration failed because the database is unreachable."
-          : err === "registration_failed" ? "Account could not be created due to a server error."
-          : err === "invalid_request" ? "Check your email and password (minimum 10 characters)."
+        const msg = err === "rate_limited" ? "Too many attempts. Try again later."
           : err === "sso_required" ? "Single sign-on is required for this account."
-          : err === "rate_limited" ? "Too many attempts. Try again later."
-          : (view === "register"
-              ? `Account could not be created (${res.status}${err ? `: ${err}` : ""}).`
-              : `Sign-in could not be completed (${res.status}${err ? `: ${err}` : ""}).`);
+          : err === "invalid_request" ? "Check your email and password (minimum 10 characters)."
+          : err === "registration_unavailable" ? "Account could not be created. Use a different email or sign in."
+          : view === "register" ? "Account could not be created. Please try again."
+          : "Invalid email or password.";
         setNotice(msg);
         return;
       }
@@ -471,7 +452,7 @@ export function App() {
       if (!res.ok) {
         setNotice(data.error === "channel_quota_exceeded"
           ? "Channel cap reached for your plan."
-          : `Could not bind group (${data.error || "rejected"}).`);
+          : "Could not bind group. Please try again.");
         return;
       }
       setConnectSession(null);
@@ -601,8 +582,7 @@ export function App() {
     setTokenBusy(true);
     setNotice(null);
     try {
-      const body: Record<string, unknown> = { name: newTokenName.trim() || "Enrollment token" };
-      if (newTokenExpiresDays) body.expires_in_days = Number(newTokenExpiresDays);
+      const body = { name: newTokenName.trim() || "Enrollment token", validity: newTokenValidity };
       const res = await fetch("/api/agent/enrollment-tokens", {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
@@ -610,15 +590,19 @@ export function App() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok || typeof data?.token !== "string") {
-        setNotice(data?.error === "invalid_expires_in_days" ? "Expiration must be between 1 and 3650 days." : "Could not create enrollment token.");
+        setNotice("Could not create enrollment token. Please try again.");
         return;
       }
-      setRevealedEnrollmentToken({
-        token: data.token,
-        enroll_command: `sudo sifi-agent enroll --server ${enrollOrigin} --token ${data.token}`,
-      });
+      const enrollCommand =
+        typeof data.enroll_command === "string"
+          ? data.enroll_command
+          : enrollOrigin
+            ? `sudo sifi-agent enroll --server ${enrollOrigin} --token ${data.token}`
+            : "";
+      setRevealedEnrollmentToken({ token: data.token, enroll_command: enrollCommand });
+      setTokenModalOpen(false);
       setNewTokenName("");
-      setNewTokenExpiresDays("");
+      setNewTokenValidity("90");
       await loadEnrollmentTokens(token);
       setNotice("Enrollment token created. Copy it now; it is shown only once.");
     } finally {
@@ -663,7 +647,7 @@ export function App() {
         return;
       }
       await loadEnrollmentTokens(token);
-      setNotice("Enrollment token revoked. Already-enrolled servers remain connected.");
+      setNotice("Enrollment token revoked. Servers enrolled under this key have been disconnected.");
     } finally {
       setTokenBusy(false);
     }
@@ -751,7 +735,6 @@ export function App() {
   }
   const displayEmail = identity?.identity?.email || workEmail || "Authenticated user";
   const displayRole = identity?.identity?.role || "Unavailable";
-  const tenantLabel = identity?.tenant_id ? `${identity.tenant_id.slice(0, 8)}…${identity.tenant_id.slice(-4)}` : "Tenant scope";
   const nav = [
     { key: "overview" as const, label: "Overview", icon: (<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>) },
     { key: "channels" as const, label: "Channels", icon: (<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>) },
@@ -769,9 +752,7 @@ export function App() {
           headers: { Authorization: `Bearer ${authToken}` },
         });
         if (!res.ok) {
-          const data = await res.json().catch(() => ({}));
-          const err = typeof data?.error === "string" ? data.error : "logout_failed";
-          setNotice(`Sign out failed (${err}). Please try again.`);
+          setNotice("Sign out failed. Please try again.");
           return;
         }
       }
@@ -786,9 +767,8 @@ export function App() {
       setEnrollmentTokens([]);
       setEnrollmentTokensLoaded(false);
       setRevealedEnrollmentToken(null);
+      setTokenModalOpen(false);
       setConnectSession(null);
-      setOpaqueToken("");
-      setSessionMode("bootstrap");
       setTab("overview");
       setView("signin");
     } catch {
@@ -807,7 +787,6 @@ export function App() {
           <div className="px-5 py-5">
             <p className="font-display text-[20px] font-semibold tracking-tight text-slate-900">Sifi</p>
             <p className="mt-1 text-[11px] tracking-wide text-slate-500">Intelligence workspace</p>
-            <p className="mt-2 font-mono-ui text-[10px] text-slate-400 truncate" title={identity?.tenant_id || ""}>{tenantLabel}</p>
           </div>
           <nav className="flex-1 space-y-1 px-3 py-2">
             {nav.map((item) => {
@@ -873,9 +852,7 @@ export function App() {
           <div className="space-y-3 rounded-sm border border-slate-200 bg-white p-4 text-sm">
             <div className="flex items-center justify-between">
               <div>
-                <p className="font-semibold capitalize">
-                  {connectSession.channel_type} Connect Session ({connectSession.status.replace("_", " ")})
-                </p>
+                <p className="font-semibold">Connect your {connectSession.channel_type === "telegram" ? "Telegram" : "channel"}</p>
                 <p className="text-xs text-slate-600">
                   Add Sifi as an admin in your target group. Verified admin groups appear below.
                 </p>
@@ -910,10 +887,11 @@ export function App() {
                 {(connectSession.discovered_chats || []).map((chat) => (
                   <div key={chat.chat_id} className="flex items-center justify-between px-3 py-2.5">
                     <div>
-                      <p className="font-medium text-slate-900">{chat.title || chat.chat_id}</p>
-                      <p className="text-xs text-slate-500">
-                        {chat.chat_type || "group"} · {chat.verified_admin ? "Admin verified" : "Pending check"}
-                      </p>
+                        <p className="font-medium text-slate-900">{chat.title || "Group"}</p>
+                        <p className="text-xs text-slate-500">
+                          {chat.verified_admin ? "Admin verified" : "Pending check"}
+                        </p>
+
                     </div>
                     <button
                       disabled={bindingBusy || !chat.verified_admin}
@@ -926,7 +904,7 @@ export function App() {
                 ))}
               </div>
             ) : (
-              <p className="text-xs text-slate-500">Waiting for admin group discovery webhook...</p>
+              <p className="text-xs text-slate-500">Waiting for group discovery...</p>
             )}
           </div>
         )}
@@ -954,9 +932,9 @@ export function App() {
             <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
               {[
                 { label: "Plan", value: PLANS[plan].name, sub: (billing?.status || "Status unavailable"), icon: "plan" },
-                { label: "Active channels", value: `${activeCount} / ${maxChannels}`, sub: "Tenant channel quota", icon: "channels" },
-                { label: "Connected scopes", value: connector ? String(connector.scopes.length) : "--", sub: connector ? `${connector.plan_code} plan policy` : "Policy unavailable", icon: "scopes" },
-                { label: "Session role", value: (identity?.identity?.role || "Unavailable"), sub: identity?.identity?.provider || (authMode === "password" ? "password" : "session"), icon: "role" },
+                { label: "Active channels", value: `${activeCount} / ${maxChannels}`, sub: "Channels in use", icon: "channels" },
+                { label: "Connected scopes", value: connector ? String(connector.scopes.length) : "--", sub: connector ? `${connector.plan_code} plan` : "Policy unavailable", icon: "scopes" },
+                { label: "Workspace role", value: (identity?.identity?.role || "Unavailable"), sub: "Workspace access", icon: "role" },
               ].map((k) => (
                 <div key={k.label} className="rounded-sm border border-[#e2e8f0] bg-white p-4 shadow-xs">
                   <div className="flex items-start justify-between gap-3">
@@ -979,27 +957,26 @@ export function App() {
             <section className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
               <div className="flex items-center justify-between border-b border-[#e2e8f0] px-5 py-4">
                 <div>
-                  <h3 className="font-display text-sm font-semibold text-slate-900">Channel matrix</h3>
-                  <p className="mt-1 text-xs text-slate-500">Tenant-scoped channel posture and transport state.</p>
+                  <h3 className="font-display text-sm font-semibold text-slate-900">Channels</h3>
+                  <p className="mt-1 text-xs text-slate-500">Connected messaging channels for your workspace.</p>
                 </div>
                 <button onClick={() => setTab("channels")} className="rounded-sm border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50">Manage channels</button>
               </div>
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[720px] text-left text-sm">
+                <table className="w-full text-left text-sm">
                   <thead className="bg-slate-50 text-[11px] uppercase tracking-[0.06em] text-slate-500">
                     <tr>
                       <th className="px-5 py-3 font-medium">Channel</th>
-                      <th className="px-5 py-3 font-medium">Transport / Auth</th>
                       <th className="px-5 py-3 font-medium">Status</th>
                       <th className="px-5 py-3 font-medium text-right">Action</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {[
-                      { name: "Web", mode: "Session token (BFF verified)", status: "active" as const },
-                      { name: "Telegram", mode: "Webhook secret + tenant binding", status: connected.telegram ? "active" as const : "disconnected" as const },
-                      { name: "Slack", mode: "Signed request + tenant binding", status: connected.slack ? "active" as const : "disconnected" as const },
-                      { name: "Discord", mode: "Signature verify + tenant binding", status: connected.discord ? "active" as const : "disconnected" as const },
+                      { name: "Web", status: "active" as const },
+                      { name: "Telegram", status: connected.telegram ? "active" as const : "disconnected" as const },
+                      { name: "Slack", status: connected.slack ? "active" as const : "disconnected" as const },
+                      { name: "Discord", status: connected.discord ? "active" as const : "disconnected" as const },
                     ].map((row) => (
                       <tr key={row.name} className="text-slate-700">
                         <td className="px-5 py-3">
@@ -1013,7 +990,6 @@ export function App() {
                             <span className="font-medium text-slate-900">{row.name}</span>
                           </div>
                         </td>
-                        <td className="px-5 py-3 text-slate-600">{row.mode}</td>
                         <td className="px-5 py-3">
                           <span className={`inline-flex items-center gap-1.5 rounded-sm px-2 py-1 text-[11px] font-medium ${row.status === "active" ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-600"}`}>
                             <span className={`h-1.5 w-1.5 rounded-full ${row.status === "active" ? "bg-emerald-500" : "bg-slate-400"}`} />
@@ -1034,7 +1010,7 @@ export function App() {
               <div className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
                 <div className="border-b border-[#e2e8f0] px-5 py-4">
                   <h3 className="font-display text-sm font-semibold text-slate-900">Tool runs</h3>
-                  <p className="mt-1 text-xs text-slate-500">Recent tenant-scoped tool executions.</p>
+                  <p className="mt-1 text-xs text-slate-500">Recent workspace activity.</p>
                 </div>
                 <div className="max-h-[340px] overflow-auto">
                   <table className="w-full text-left text-xs">
@@ -1048,7 +1024,7 @@ export function App() {
                         <tr><td colSpan={3} className="px-5 py-10">
                           <div className="flex flex-col items-center text-center">
                             <div className="flex h-9 w-9 items-center justify-center rounded-sm border border-slate-200 bg-slate-50 text-slate-500"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg></div>
-                            <p className="mt-3 text-sm font-medium text-slate-700">No executions in current tenant scope</p>
+                            <p className="mt-3 text-sm font-medium text-slate-700">No recent activity</p>
                             <p className="mt-1 text-xs text-slate-500">Tool activity will appear here when runs are recorded.</p>
                           </div>
                         </td></tr>
@@ -1067,7 +1043,7 @@ export function App() {
               <div className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
                 <div className="border-b border-[#e2e8f0] px-5 py-4">
                   <h3 className="font-display text-sm font-semibold text-slate-900">Memory records</h3>
-                  <p className="mt-1 text-xs text-slate-500">Recent tenant-scoped memory entries.</p>
+                  <p className="mt-1 text-xs text-slate-500">Saved workspace context.</p>
                 </div>
                 <div className="max-h-[340px] overflow-auto">
                   <table className="w-full text-left text-xs">
@@ -1081,8 +1057,8 @@ export function App() {
                         <tr><td colSpan={2} className="px-5 py-10">
                           <div className="flex flex-col items-center text-center">
                             <div className="flex h-9 w-9 items-center justify-center rounded-sm border border-slate-200 bg-slate-50 text-slate-500"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><ellipse cx="12" cy="5" rx="8" ry="2"/><path d="M4 5v7c0 1.1 3.6 2 8 2s8-.9 8-2V5"/><path d="M4 12v7c0 1.1 3.6 2 8 2s8-.9 8-2v-7"/></svg></div>
-                            <p className="mt-3 text-sm font-medium text-slate-700">No memory records in current tenant scope</p>
-                            <p className="mt-1 text-xs text-slate-500">Persisted context will appear here when available.</p>
+                            <p className="mt-3 text-sm font-medium text-slate-700">No saved context yet</p>
+                            <p className="mt-1 text-xs text-slate-500">Saved context will appear here when available.</p>
                           </div>
                         </td></tr>
                       ) : memories.map((m) => (
@@ -1105,30 +1081,20 @@ export function App() {
         {tab === "channels" && (
           <div className="space-y-6">
             <section className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
-              <div className="border-b border-[#e2e8f0] px-5 py-4">
-                <h3 className="font-display text-sm font-semibold text-slate-900">Tenant Enrollment Tokens</h3>
-                <p className="mt-1 text-xs text-slate-500">Create named keys to enroll servers with <code className="font-mono-ui">sifi-agent</code>. Only the hash and prefix are stored; plaintext is shown once. Revoking or expiring a key immediately invalidates it and disconnects all hosts enrolled under it.</p>
-                <p className="mt-1 text-xs text-slate-500">API origin for enroll commands: <code className="font-mono-ui">{enrollOrigin}</code>{enrollOrigin === "<NODE_BFF_ORIGIN>" ? " (set VITE_NODE_BFF_ORIGIN to your node-bff ingress origin)" : ""}</p>
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#e2e8f0] px-5 py-4">
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-slate-900">Enrollment keys</h3>
+                  <p className="mt-1 text-xs text-slate-500">Create named keys to enroll servers with <code className="font-mono-ui">sifi-agent</code>. Plaintext is shown once. Revoking or expiring a key immediately invalidates it and disconnects all servers enrolled under it.</p>
+                  {enrollOrigin && (
+                    <p className="mt-1 text-xs text-slate-500">Enroll command target: <code className="font-mono-ui">{enrollOrigin}</code></p>
+                  )}
+                </div>
+                <button onClick={() => { setNewTokenName(""); setNewTokenValidity("90"); setTokenModalOpen(true); }} className="rounded-sm border border-slate-900 bg-slate-900 px-3 py-2 text-xs font-medium text-white hover:bg-slate-800">Create enrollment token</button>
               </div>
               <div className="space-y-4 px-5 py-4">
-                <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
-                  <div className="flex-1">
-                    <label className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-500" htmlFor="enroll-token-name">Token name</label>
-                    <input id="enroll-token-name" value={newTokenName} onChange={(e) => setNewTokenName(e.target.value)} placeholder="e.g. Production web-01" maxLength={120} className="mt-1 w-full rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900" />
-                  </div>
-                  <div>
-                    <label className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-500" htmlFor="enroll-token-expires">Expires</label>
-                    <select id="enroll-token-expires" value={newTokenExpiresDays} onChange={(e) => setNewTokenExpiresDays(e.target.value)} className="mt-1 rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900">
-                      <option value="">Never</option>
-                      <option value="30">30 days</option>
-                      <option value="90">90 days</option>
-                      <option value="365">365 days</option>
-                    </select>
-                  </div>
-                  <button onClick={() => void createEnrollmentToken()} disabled={tokenBusy} className="rounded-sm border border-slate-900 bg-slate-900 px-3 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50">
-                    {tokenBusy ? "Working..." : "Create token"}
-                  </button>
-                </div>
+                {!enrollOrigin && (
+                  <p className="rounded-sm border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">Your API origin is not configured. Set it before generating ready-to-run enrollment commands.</p>
+                )}
 
                 {revealedEnrollmentToken && (
                   <div className="rounded-sm border border-amber-200 bg-amber-50 p-3">
@@ -1137,75 +1103,71 @@ export function App() {
                       <code className="block flex-1 overflow-x-auto rounded-sm border border-amber-200 bg-white px-3 py-2 font-mono-ui text-xs text-slate-900">{revealedEnrollmentToken.token}</code>
                       <button onClick={() => void copyText(revealedEnrollmentToken.token, "Token")} className="rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Copy token</button>
                     </div>
-                    <p className="mt-3 text-[11px] font-medium uppercase tracking-[0.06em] text-amber-900">Enroll command</p>
-                    <div className="mt-1 flex flex-col gap-2 sm:flex-row sm:items-center">
-                      <code className="block flex-1 overflow-x-auto rounded-sm border border-amber-200 bg-white px-3 py-2 font-mono-ui text-xs text-slate-900">{revealedEnrollmentToken.enroll_command}</code>
-                      <button onClick={() => void copyText(revealedEnrollmentToken.enroll_command, "Enroll command")} className="rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Copy</button>
-                    </div>
-                    <p className="mt-2 text-xs text-amber-800">Shown once. Already-enrolled servers keep their own per-host lease.</p>
+                    {revealedEnrollmentToken.enroll_command && (
+                      <>
+                        <p className="mt-3 text-[11px] font-medium uppercase tracking-[0.06em] text-amber-900">Enroll command</p>
+                        <div className="mt-1 flex flex-col gap-2 sm:flex-row sm:items-center">
+                          <code className="block flex-1 overflow-x-auto rounded-sm border border-amber-200 bg-white px-3 py-2 font-mono-ui text-xs text-slate-900">{revealedEnrollmentToken.enroll_command}</code>
+                          <button onClick={() => void copyText(revealedEnrollmentToken.enroll_command, "Enroll command")} className="rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Copy</button>
+                        </div>
+                      </>
+                    )}
+                    <p className="mt-2 text-xs text-amber-800">Shown once. Revoking or expiring this key disconnects all servers enrolled under it.</p>
                   </div>
                 )}
 
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-200 text-[11px] uppercase tracking-[0.06em] text-slate-500">
-                        <th className="px-3 py-2">Name</th>
-                        <th className="px-3 py-2">Prefix</th>
-                        <th className="px-3 py-2">Status</th>
-                        <th className="px-3 py-2">Created by</th>
-                        <th className="px-3 py-2">Created</th>
-                        <th className="px-3 py-2">Last used</th>
-                        <th className="px-3 py-2">Expires</th>
-                        <th className="px-3 py-2">Enrollments</th>
-                        <th className="px-3 py-2">Actions</th>
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-[11px] uppercase tracking-[0.06em] text-slate-500">
+                      <th className="px-3 py-2">Name</th>
+                      <th className="px-3 py-2">Prefix</th>
+                      <th className="px-3 py-2">Status</th>
+                      <th className="px-3 py-2">Expires</th>
+                      <th className="px-3 py-2">Enrollments</th>
+                      <th className="px-3 py-2">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {!enrollmentTokensLoaded && (
+                      <tr><td colSpan={6} className="px-3 py-3 text-slate-500">Loading...</td></tr>
+                    )}
+                    {enrollmentTokensLoaded && enrollmentTokens.length === 0 && (
+                      <tr><td colSpan={6} className="px-3 py-3 text-slate-500">No enrollment tokens yet.</td></tr>
+                    )}
+                    {enrollmentTokens.map((item) => (
+                      <tr key={item.id}>
+                        <td className="px-3 py-2">
+                          {renamingTokenId === item.id ? (
+                            <div className="flex gap-1">
+                              <input value={renameValue} onChange={(e) => setRenameValue(e.target.value)} maxLength={120} className="w-36 rounded-sm border border-slate-300 px-2 py-1 text-xs" />
+                              <button onClick={() => void renameEnrollmentToken(item.id, renameValue)} disabled={tokenBusy} className="rounded-sm border border-slate-300 px-2 py-1 text-xs">Save</button>
+                              <button onClick={() => setRenamingTokenId(null)} className="rounded-sm border border-slate-300 px-2 py-1 text-xs">Cancel</button>
+                            </div>
+                          ) : (
+                            <span className="font-medium text-slate-900">{item.name || "Enrollment token"}</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 font-mono-ui text-slate-700">{item.token_masked || item.token_prefix || "—"}</td>
+                        <td className="px-3 py-2">
+                          <span className={item.status === "active" ? "text-emerald-700" : "text-slate-500"}>{item.status}</span>
+                        </td>
+                        <td className="px-3 py-2 text-slate-500">{item.expires_at ? new Date(item.expires_at).toLocaleString() : "Never"}</td>
+                        <td className="px-3 py-2 tabular-nums text-slate-600">{item.enrollment_count}</td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <button onClick={() => { setRenamingTokenId(item.id); setRenameValue(item.name || ""); }} disabled={tokenBusy || item.status === "revoked"} className="mr-2 rounded-sm border border-slate-300 px-2 py-1 text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-40">Rename</button>
+                          <button onClick={() => void revokeEnrollmentToken(item.id)} disabled={tokenBusy || item.status === "revoked"} className="rounded-sm border border-rose-300 px-2 py-1 text-xs text-rose-700 hover:bg-rose-50 disabled:opacity-40">Revoke</button>
+                        </td>
                       </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {!enrollmentTokensLoaded && (
-                        <tr><td colSpan={9} className="px-3 py-3 text-slate-500">Loading...</td></tr>
-                      )}
-                      {enrollmentTokensLoaded && enrollmentTokens.length === 0 && (
-                        <tr><td colSpan={9} className="px-3 py-3 text-slate-500">No enrollment tokens yet.</td></tr>
-                      )}
-                      {enrollmentTokens.map((item) => (
-                        <tr key={item.id}>
-                          <td className="px-3 py-2">
-                            {renamingTokenId === item.id ? (
-                              <div className="flex gap-1">
-                                <input value={renameValue} onChange={(e) => setRenameValue(e.target.value)} maxLength={120} className="w-36 rounded-sm border border-slate-300 px-2 py-1 text-xs" />
-                                <button onClick={() => void renameEnrollmentToken(item.id, renameValue)} disabled={tokenBusy} className="rounded-sm border border-slate-300 px-2 py-1 text-xs">Save</button>
-                                <button onClick={() => setRenamingTokenId(null)} className="rounded-sm border border-slate-300 px-2 py-1 text-xs">Cancel</button>
-                              </div>
-                            ) : (
-                              <span className="font-medium text-slate-900">{item.name || "Enrollment token"}</span>
-                            )}
-                          </td>
-                          <td className="px-3 py-2 font-mono-ui text-slate-700">{item.token_masked || item.token_prefix || "—"}</td>
-                          <td className="px-3 py-2">
-                            <span className={item.status === "active" ? "text-emerald-700" : "text-slate-500"}>{item.status}</span>
-                          </td>
-                          <td className="px-3 py-2 text-slate-600">{item.created_by_email || "—"}</td>
-                          <td className="px-3 py-2 text-slate-500">{item.created_at ? new Date(item.created_at).toLocaleString() : "—"}</td>
-                          <td className="px-3 py-2 text-slate-500">{item.last_used_at ? new Date(item.last_used_at).toLocaleString() : "Never"}</td>
-                          <td className="px-3 py-2 text-slate-500">{item.expires_at ? new Date(item.expires_at).toLocaleString() : "Never"}</td>
-                          <td className="px-3 py-2 tabular-nums text-slate-600">{item.enrollment_count}</td>
-                          <td className="px-3 py-2 whitespace-nowrap">
-                            <button onClick={() => { setRenamingTokenId(item.id); setRenameValue(item.name || ""); }} disabled={tokenBusy || item.status === "revoked"} className="mr-2 rounded-sm border border-slate-300 px-2 py-1 text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-40">Rename</button>
-                            <button onClick={() => void revokeEnrollmentToken(item.id)} disabled={tokenBusy || item.status === "revoked"} className="rounded-sm border border-rose-300 px-2 py-1 text-xs text-rose-700 hover:bg-rose-50 disabled:opacity-40">Revoke</button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </section>
 
             <section className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
               <div className="border-b border-[#e2e8f0] px-5 py-4">
                 <h3 className="font-display text-sm font-semibold text-slate-900">Channel management</h3>
-                <p className="mt-1 text-xs text-slate-500">Connect or revoke tenant-scoped channel bindings. Limits are enforced server-side.</p>
+                <p className="mt-1 text-xs text-slate-500">Connect or disconnect messaging channels for your workspace.</p>
               </div>
               <div className="divide-y divide-slate-100">
                 {(["telegram", "slack", "discord"] as ChannelKey[]).map((key) => {
@@ -1227,7 +1189,7 @@ export function App() {
                               {isConnected ? "Active" : "Disconnected"}
                             </span>
                           </div>
-                          <p className="mt-1 text-xs text-slate-500">{floor}+ plan required · server-verified binding flow</p>
+                          <p className="mt-1 text-xs text-slate-500">{floor}+ plan required · guided setup</p>
                         </div>
                       </div>
                       <button onClick={() => void toggleChannel(key)} className={`rounded-sm px-4 py-2 text-xs font-medium ${isConnected ? "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50" : "bg-slate-900 text-white hover:bg-slate-800"}`}>
@@ -1243,12 +1205,8 @@ export function App() {
 
         {tab === "chat" && (
           <WebChatConsole
-            token={chatToken}
-            sessionMode={sessionMode}
-            onSessionModeChange={setSessionMode}
-            opaqueToken={opaqueToken}
-            onOpaqueTokenChange={setOpaqueToken}
-            onInvalidIdentity={handleChatInvalidIdentity}
+            token={token}
+            onInvalidIdentity={() => setNotice("Your session has expired. Please sign in again.")}
             reportClientError={reportClientError}
           />
         )}
@@ -1260,7 +1218,7 @@ export function App() {
                 <div>
                   <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-slate-500">Subscription</p>
                   <p className="mt-2 font-display text-xl font-semibold text-slate-900">{PLANS[plan].name} <span className="text-slate-300">·</span> <span className="capitalize text-slate-700">{billing?.status || "unknown"}</span></p>
-                  <p className="mt-1 text-xs text-slate-500">{billing?.customer_ready ? "Billing account is provisioned for this tenant." : "No billing account has been created for this workspace."}</p>
+                  <p className="mt-1 text-xs text-slate-500">{billing?.customer_ready ? "Billing is set up for this workspace." : "No billing account yet."}</p>
                 </div>
                 <button onClick={() => void openBillingPortal()} disabled={busy || !billing?.customer_ready} className="rounded-sm border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50">Manage billing</button>
               </div>
@@ -1284,6 +1242,78 @@ export function App() {
               })}
             </div>
           </section>
+        )}
+
+        {tokenModalOpen && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 px-4"
+            onClick={() => {
+              if (!tokenBusy) setTokenModalOpen(false);
+            }}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="create-enrollment-token-title"
+              className="w-full max-w-md rounded-sm border border-slate-200 bg-white p-5 shadow-lg"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 id="create-enrollment-token-title" className="font-display text-sm font-semibold text-slate-900">Create enrollment token</h3>
+                  <p className="mt-1 text-xs text-slate-500">Revoking or expiring a key immediately invalidates it and disconnects all servers enrolled under it.</p>
+                </div>
+                <button type="button" aria-label="Close" onClick={() => setTokenModalOpen(false)} disabled={tokenBusy} className="text-slate-400 hover:text-slate-700 disabled:opacity-40">×</button>
+              </div>
+              <div className="mt-5 space-y-4">
+                <label className="block">
+                  <span className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-500">Token name</span>
+                  <input
+                    value={newTokenName}
+                    onChange={(e) => setNewTokenName(e.target.value)}
+                    placeholder="e.g. Production web-01"
+                    maxLength={120}
+                    autoFocus
+                    className="mt-1 w-full rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                  />
+                </label>
+                <fieldset>
+                  <legend className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-500">Expires</legend>
+                  <div className="mt-2 grid grid-cols-2 gap-2">
+                    {([
+                      { value: "30", label: "30 days" },
+                      { value: "60", label: "60 days" },
+                      { value: "90", label: "90 days" },
+                      { value: "never", label: "Never" },
+                    ] as const).map((option) => (
+                      <label
+                        key={option.value}
+                        className={`flex cursor-pointer items-center gap-2 rounded-sm border px-3 py-2 text-xs ${
+                          newTokenValidity === option.value
+                            ? "border-slate-900 bg-slate-50 font-medium text-slate-900"
+                            : "border-slate-200 text-slate-700 hover:bg-slate-50"
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="token-validity"
+                          value={option.value}
+                          checked={newTokenValidity === option.value}
+                          onChange={() => setNewTokenValidity(option.value)}
+                          className="accent-slate-900"
+                        />
+                        {option.label}
+                      </label>
+                    ))}
+                  </div>
+                </fieldset>
+              </div>
+              <div className="mt-5 flex justify-end gap-2">
+                <button type="button" onClick={() => setTokenModalOpen(false)} disabled={tokenBusy} className="rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50">Cancel</button>
+                <button type="button" onClick={() => void createEnrollmentToken()} disabled={tokenBusy} className="rounded-sm border border-slate-900 bg-slate-900 px-3 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50">{tokenBusy ? "Creating..." : "Create token"}</button>
+              </div>
+            </div>
+          </div>
         )}
             </div>
           </main>

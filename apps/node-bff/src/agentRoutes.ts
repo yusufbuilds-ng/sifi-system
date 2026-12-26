@@ -4,6 +4,7 @@ import { Pool } from "pg";
 import { requireIdentity, type IdentityRequest } from "./identityAuth.js";
 import { createPgPool } from "./dbConfig.js";
 import { redactLogText } from "./logRedact.js";
+import { safeErrorResponse } from "./httpSecurity.js";
 import {
   LEGACY_ENROLL_TOKEN_RE,
   MULTI_ENROLL_TOKEN_RE,
@@ -38,9 +39,7 @@ export interface AgentRouterOptions {
 function asyncRoute<T extends Request = IdentityRequest>(handler: (req: T, res: Response) => Promise<unknown>) {
   return (req: Request, res: Response) => {
     Promise.resolve(handler(req as T, res)).catch((err) => {
-      const msg = err instanceof Error ? err.message : "unknown_error";
-      console.error("[agent] handler failed", redactLogText(msg));
-      if (!res.headersSent) res.status(500).json({ ok: false, error: "internal_error" });
+      if (!res.headersSent) safeErrorResponse(res, 500, "internal_error", err);
     });
   };
 }
@@ -150,7 +149,12 @@ function resolveEnrollOrigin(req: Request): string {
     const proto = String(req.header("x-forwarded-proto") || "").split(",")[0].trim() || req.protocol || "https";
     return `${proto}://${host}`;
   }
-  return "<NODE_BFF_ORIGIN>";
+  return "";
+}
+
+function buildEnrollCommand(req: Request, rawToken: string): string | undefined {
+  const origin = resolveEnrollOrigin(req);
+  return origin ? `sudo sifi-agent enroll --server ${origin} --token ${rawToken}` : undefined;
 }
 
 function actorFrom(req: IdentityRequest): TokenActor {
@@ -200,7 +204,7 @@ function registerHostStream(hostId: string, res: Response): () => void {
   };
 }
 
-function disconnectHostStreams(hostIds: string[], reason: string): number {
+function disconnectHostStreams(hostIds: string[]): number {
   const unique = [...new Set(hostIds.filter(Boolean))];
   let closed = 0;
   for (const hostId of unique) {
@@ -210,7 +214,7 @@ function disconnectHostStreams(hostIds: string[], reason: string): number {
     for (const res of set) {
       try {
         if (!res.writableEnded) {
-          res.write(`event: revoked\ndata: ${JSON.stringify({ host_id: hostId, reason })}\n\n`);
+          res.write(`event: revoked\ndata: ${JSON.stringify({ host_id: hostId })}\n\n`);
           res.end();
           closed += 1;
         }
@@ -226,7 +230,7 @@ async function expireHostLeases(db: DbLike, reason = "enrollment_key_expired"): 
   try {
     const r = await db.query<{ host_id: string }>("SELECT host_id FROM public.expire_hosts_for_enrollment_keys()");
     const ids = r.rows.map((row) => String(row.host_id));
-    if (ids.length > 0) disconnectHostStreams(ids, reason);
+    if (ids.length > 0) disconnectHostStreams(ids);
     return ids;
   } catch (err) {
     console.warn("[agent] expiry sweep failed", redactLogText(err));
@@ -272,19 +276,14 @@ async function resolveHostLease(db: DbLike, req: Request): Promise<LeaseResoluti
     return { ok: false, status: 401, body: { ok: false, error: "invalid_host_secret", message: "Invalid host lease." } };
   }
   if (row.active === false) {
-    const reason = String(
-      row.revocation_reason ||
-      (row.key_revoked ? "enrollment_key_revoked" : row.key_expired ? "enrollment_key_expired" : row.revoked_at ? "host_revoked" : "host_inactive")
-    );
-    const error = reason === "enrollment_key_expired" ? "host_expired" : "host_revoked";
+    const error = row.key_expired || row.revocation_reason === "enrollment_key_expired" ? "host_expired" : "host_revoked";
     return {
       ok: false,
       status: 401,
       body: {
         ok: false,
         error,
-        reason,
-        message: `Host lease disconnected (${reason}). Re-enroll with an active enrollment key.`,
+        message: "Host lease disconnected. Re-enroll with an active enrollment key.",
       },
     };
   }
@@ -360,12 +359,13 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
         [tenantId, actor.userId || actor.email || "unknown", row.id, JSON.stringify({ name: parsed.name, token_prefix: token.prefix, expires_at: parsed.expiresAt })]
       );
       await client.query("COMMIT");
+      const enrollCommand = buildEnrollCommand(req, token.raw);
       return res.status(201).json({
         ok: true,
         token: token.raw,
         token_prefix: token.prefix,
         token_masked: maskTokenPrefix(token.prefix),
-        enroll_command: `sudo sifi-agent enroll --server ${resolveEnrollOrigin(req)} --token ${token.raw}`,
+        ...(enrollCommand ? { enroll_command: enrollCommand } : {}),
         enrollment_token: serializeEnrollmentToken(auditable),
         note: "Shown once. Revoking or expiring this key immediately invalidates it and disconnects all servers enrolled under it.",
       });
@@ -489,7 +489,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
         );
       }
       await client.query("COMMIT");
-      const closedStreams = disconnectHostStreams(disconnectedHostIds, "enrollment_key_revoked");
+      const closedStreams = disconnectHostStreams(disconnectedHostIds);
       return res.json({
         ok: true,
         enrollment_token: serializeEnrollmentToken({ ...upd.rows[0], created_by_email: row.created_by_email }),
@@ -563,6 +563,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
         [tenantId, actor.userId || actor.email || "unknown", ins.rows[0].id, JSON.stringify({ name: "Enrollment token", token_prefix: token.prefix })]
       );
       await client.query("COMMIT");
+      const enrollCommand = buildEnrollCommand(req, token.raw);
       return res.status(201).json({
         ok: true,
         status: "active",
@@ -570,7 +571,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
         token_prefix: token.prefix,
         token_masked: maskTokenPrefix(token.prefix),
         created_at: ins.rows[0].created_at,
-        enroll_command: `sudo sifi-agent enroll --server ${resolveEnrollOrigin(req)} --token ${token.raw}`,
+        ...(enrollCommand ? { enroll_command: enrollCommand } : {}),
         note: "Shown once. Existing enrollment tokens and their enrolled servers remain active until revoked or expired.",
       });
     } catch (err) {
@@ -807,8 +808,6 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
         host_uid: hostUid,
         host_secret: hostSecret,
         enrollment_key_id: enrollmentKeyId,
-        credential_path_hint: "/etc/sifi-agent/agent.env",
-        probe_path_hint: "/var/lib/sifi-agent/probe.json",
       });
     } catch (err) {
       await client.query("ROLLBACK").catch(() => {});

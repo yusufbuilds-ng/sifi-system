@@ -300,7 +300,8 @@ test("create/list multi-key enrollment tokens stores only hash and prefix", asyn
     });
     assert.equal(created.status, 201);
     assert.match(created.body.token, /^sifi_tok_[A-Za-z0-9_-]{43}$/);
-    assert.match(created.body.enroll_command, /^sudo sifi-agent enroll --server (https?:\/\/[^\s]+|<NODE_BFF_ORIGIN>) --token sifi_tok_/);
+    assert.match(created.body.enroll_command, /^sudo sifi-agent enroll --server https?:\/\/[^\s]+ --token sifi_tok_/);
+    assert.ok(!created.body.enroll_command.includes("<NODE_BFF_ORIGIN>"));
     assert.equal(created.body.enrollment_token.name, "Production web-01");
     assert.equal(created.body.enrollment_token.status, "active");
     assert.equal(store.tokens.length, 1);
@@ -380,8 +381,8 @@ test("enrollment token exchange binds key lineage; revocation immediately discon
     const enrolled = await req(srv.base, "/api/agent/enroll", { method: "POST", body: enrollBody });
     assert.equal(enrolled.status, 201);
     assert.match(enrolled.body.host_secret, /^sifi_host_[A-Za-z0-9_-]{43}$/);
-    assert.equal(enrolled.body.credential_path_hint, "/etc/sifi-agent/agent.env");
-    assert.equal(enrolled.body.probe_path_hint, "/var/lib/sifi-agent/probe.json");
+    assert.equal(enrolled.body.credential_path_hint, undefined);
+    assert.equal(enrolled.body.probe_path_hint, undefined);
     assert.equal(enrolled.body.enrollment_key_id, tokenId);
     assert.equal(store.hosts[0].enrollment_key_id, tokenId);
     assert.equal(store.tokens[0].enrollment_count, 1);
@@ -428,7 +429,8 @@ test("enrollment token exchange binds key lineage; revocation immediately discon
     });
     assert.equal(hb.status, 401);
     assert.equal(hb.body.error, "host_revoked");
-    assert.equal(hb.body.reason, "enrollment_key_revoked");
+    assert.equal(hb.body.reason, undefined);
+    assert.ok(!JSON.stringify(hb.body).includes("enrollment_key_revoked"));
 
     const probe = await req(srv.base, "/api/agent/probe", {
       method: "POST",
@@ -436,7 +438,7 @@ test("enrollment token exchange binds key lineage; revocation immediately discon
       body: { probe_json: { os: { id: "ubuntu", version_id: "24.04" } } },
     });
     assert.equal(probe.status, 401);
-    assert.equal(probe.body.reason, "enrollment_key_revoked");
+    assert.equal(probe.body.reason, undefined);
     assert.equal(store.hosts[0].probe_json.docker.socket_present, false);
   } finally {
     await srv.close();
@@ -484,12 +486,13 @@ test("revoking one key closes active host streams without affecting other keys o
       streamText += decoder.decode(chunk.value);
     }
     assert.match(streamText, /event: revoked/);
-    assert.match(streamText, /enrollment_key_revoked/);
+    assert.ok(!streamText.includes("enrollment_key_revoked"));
     controller.abort();
 
     const leaseA = await req(srv.base, "/api/agent/lease", { bearer: hostA.body.host_secret });
     assert.equal(leaseA.status, 401);
-    assert.equal(leaseA.body.reason, "enrollment_key_revoked");
+    assert.equal(leaseA.body.error, "host_revoked");
+    assert.equal(leaseA.body.reason, undefined);
     const leaseB = await req(srv.base, "/api/agent/lease", { bearer: hostB.body.host_secret });
     assert.equal(leaseB.status, 200);
     assert.equal(leaseB.body.host_id, hostB.body.host_id);
@@ -506,7 +509,7 @@ test("expired enrollment key immediately disconnects hosts on next lease check",
   try {
     const created = await req(srv.base, "/api/agent/enrollment-tokens", {
       method: "POST",
-      body: { name: "Short key", expires_in_days: 1 },
+      body: { name: "Short key", expires_in_days: 30 },
     });
     const enrolled = await req(srv.base, "/api/agent/enroll", {
       method: "POST",
@@ -522,7 +525,7 @@ test("expired enrollment key immediately disconnects hosts on next lease check",
     });
     assert.equal(hb.status, 401);
     assert.equal(hb.body.error, "host_expired");
-    assert.equal(hb.body.reason, "enrollment_key_expired");
+    assert.equal(hb.body.reason, undefined);
     assert.equal(store.hosts[0].revocation_reason, "enrollment_key_expired");
 
     const reEnroll = await req(srv.base, "/api/agent/enroll", {

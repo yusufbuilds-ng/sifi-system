@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { Queue, Worker, type Job } from "bullmq";
 import { redisConnection } from "./ingressQueue.js";
 import { CONNECTOR_LIMITS, type ConnectorCommand, type ConnectorScope } from "./connectorPolicy.js";
+import { redactLogText } from "./logRedact.js";
 
 export interface ConnectorCommandJob {
   job_id: string;
@@ -278,6 +279,7 @@ export function startConnectorWorker(): Worker<ConnectorCommandJob> | null {
         await recordConnectorBreakerSuccess(data.tenant_id);
       } catch (err) {
         await recordConnectorBreakerFailure(data.tenant_id);
+        console.error("[connector] execution failed", redactLogText(err).slice(0, 300));
         result = {
           job_id: data.job_id,
           tenant_id: data.tenant_id,
@@ -289,7 +291,7 @@ export function startConnectorWorker(): Worker<ConnectorCommandJob> | null {
           stderr: "",
           truncated: false,
           duration_ms: Date.now() - startedAt,
-          error: (err instanceof Error ? err.message : "connector_error").slice(0, 120),
+          error: "connector_execution_failed",
           stored_at: new Date().toISOString(),
         };
       }

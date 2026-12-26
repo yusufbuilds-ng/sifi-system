@@ -26,6 +26,7 @@ import { authRouter } from "./authRoutes.js";
 import { enterpriseAuthRouter } from "./enterpriseAuth.js";
 import { identityRouter } from "./identityAuth.js";
 import { billingRouter, stripeWebhookRouter } from "./billingRoutes.js";
+import { applySecurityHeaders, installApiNotFound, installErrorHandler } from "./httpSecurity.js";
 
 function requiredEnv(name: string): string {
   const v = process.env[name];
@@ -61,6 +62,7 @@ validateRuntimeEnv();
 
 const app = express();
 app.disable("x-powered-by");
+app.use(applySecurityHeaders);
 app.use("/webhooks/slack", express.raw({ type: "application/json" }));
 app.use("/webhooks/discord", express.raw({ type: "application/json" }));
 app.use("/webhooks/stripe", express.raw({ type: "application/json" }));
@@ -83,7 +85,7 @@ function verifyTelegramSecret(headerVal: string | undefined): boolean {
 }
 
 app.get("/health", (_req, res) => {
-  res.json({ ok: true, service: "node-bff" });
+  res.json({ ok: true });
 });
 
 app.post("/webhooks/telegram", async (req, res) => {
@@ -264,6 +266,9 @@ if (webProtoDist) {
 } else {
   console.warn("[node-bff] web-proto dist not found; API-only mode");
 }
+
+installApiNotFound(app);
+installErrorHandler(app);
 
 const server = app.listen(port, "0.0.0.0", () => {
   console.log(`node-bff listening on :${port}`);

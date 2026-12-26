@@ -85,24 +85,31 @@ export function serializeEnrollmentToken(row: EnrollmentTokenRow, now: Date = ne
   };
 }
 
+export const ALLOWED_EXPIRATION_DAYS = [30, 60, 90] as const;
+
 export function parseCreateTokenInput(body: Record<string, unknown> | undefined): { name: string; expiresAt: string | null } | { error: string } {
   const rawName = typeof body?.name === "string" ? body.name.trim() : "";
   const name = rawName.slice(0, 120) || "Enrollment token";
-  let expiresAt: string | null = null;
-  const rawExpiresAt = body?.expires_at;
-  if (rawExpiresAt !== undefined && rawExpiresAt !== null && rawExpiresAt !== "") {
-    if (typeof rawExpiresAt !== "string" || Number.isNaN(Date.parse(rawExpiresAt))) {
-      return { error: "invalid_expires_at" };
-    }
-    expiresAt = new Date(rawExpiresAt).toISOString();
-  } else {
-    const daysRaw = body?.expires_in_days;
-    if (daysRaw !== undefined && daysRaw !== null && daysRaw !== "") {
-      const days = Number(daysRaw);
-      if (!Number.isFinite(days) || days <= 0 || days > 3650) return { error: "invalid_expires_in_days" };
-      expiresAt = new Date(Date.now() + Math.trunc(days) * 86_400_000).toISOString();
-    }
+  if (body?.expires_at !== undefined && body?.expires_at !== null && body?.expires_at !== "") {
+    return { error: "invalid_expires_in_days" };
   }
-  if (expiresAt && new Date(expiresAt).getTime() <= Date.now()) return { error: "invalid_expires_at" };
+
+  let days: number | null = null;
+  const rawValidity = body?.validity;
+  const rawDays = body?.expires_in_days;
+  if (rawValidity !== undefined && rawValidity !== null && rawValidity !== "") {
+    const validity = String(rawValidity);
+    if (validity === "never") days = null;
+    else if ((ALLOWED_EXPIRATION_DAYS as readonly number[]).includes(Number(validity)) && /^\d+$/.test(validity)) days = Number(validity);
+    else return { error: "invalid_expires_in_days" };
+  } else if (rawDays !== undefined && rawDays !== null && rawDays !== "") {
+    const value = Number(rawDays);
+    if (!Number.isInteger(value) || !(ALLOWED_EXPIRATION_DAYS as readonly number[]).includes(value)) {
+      return { error: "invalid_expires_in_days" };
+    }
+    days = value;
+  }
+
+  const expiresAt = days === null ? null : new Date(Date.now() + days * 86_400_000).toISOString();
   return { name, expiresAt };
 }

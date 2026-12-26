@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from .agent import AgentContext, LLMProviderError, run_agent
 from .db import describe_pg_target, pg_conninfo, resolve_active_channel_connection, tenant_conn
 from .guardrails import TenantIsolationError, redact_secrets, validate_inbound_payload
+from .http_security import install_http_security
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("sifi.python_core")
@@ -381,9 +382,10 @@ async def lifespan(_app: FastAPI):
                     await res
 
 
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+install_http_security(app)
 
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "service": "python-core", "groq_configured": _groq_api_key_configured()}
+    return {"ok": True}
