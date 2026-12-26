@@ -282,8 +282,8 @@ async function startServer(store, actor = OWNER) {
   };
 }
 
-async function req(base, path, { method = "GET", body, bearer } = {}) {
-  const headers = {};
+async function req(base, path, { method = "GET", body, bearer, headers: extraHeaders } = {}) {
+  const headers = { ...(extraHeaders || {}) };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (bearer) headers.Authorization = `Bearer ${bearer}`;
   const resp = await fetch(`${base}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -300,8 +300,9 @@ test("create/list multi-key enrollment tokens stores only hash and prefix", asyn
     });
     assert.equal(created.status, 201);
     assert.match(created.body.token, /^sifi_tok_[A-Za-z0-9_-]{43}$/);
-    assert.match(created.body.enroll_command, /^sudo sifi-agent enroll --server https?:\/\/[^\s]+ --token sifi_tok_/);
+    assert.match(created.body.enroll_command, /^sudo sifi-agent enroll --server https?:\/\/[^\s]+$/);
     assert.ok(!created.body.enroll_command.includes("<NODE_BFF_ORIGIN>"));
+    assert.ok(!created.body.enroll_command.includes(created.body.token));
     assert.equal(created.body.enrollment_token.name, "Production web-01");
     assert.equal(created.body.enrollment_token.status, "active");
     assert.equal(store.tokens.length, 1);
@@ -420,7 +421,8 @@ test("enrollment token exchange binds key lineage; revocation immediately discon
 
     const reEnroll = await req(srv.base, "/api/agent/enroll", { method: "POST", body: enrollBody });
     assert.equal(reEnroll.status, 401);
-    assert.equal(reEnroll.body.error, "enrollment_key_revoked");
+    assert.equal(reEnroll.body.error, "invalid_token");
+    assert.equal(reEnroll.body.message, "Invalid token.");
 
     const hb = await req(srv.base, "/api/agent/heartbeat", {
       method: "POST",
@@ -533,7 +535,8 @@ test("expired enrollment key immediately disconnects hosts on next lease check",
       body: { enrollment_token: created.body.token, host_uid: "expiry-host-2", hostname: "exp-02" },
     });
     assert.equal(reEnroll.status, 401);
-    assert.equal(reEnroll.body.error, "enrollment_key_expired");
+    assert.equal(reEnroll.body.error, "invalid_token");
+    assert.equal(reEnroll.body.message, "Invalid token.");
   } finally {
     await srv.close();
     if (prevSweep === undefined) delete process.env.SIFI_EXPIRY_SWEEP_INTERVAL_MS;
@@ -587,6 +590,44 @@ test("legacy single-token and one-time enrollment tokens remain supported", asyn
       body: { enrollment_token: oneTimeRaw, host_uid: "onetime-host-2", hostname: "onetime-02" },
     });
     assert.equal(replay.status, 401);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("enrollment is rate limited per IP and stream/heartbeat require a valid lease", async () => {
+  const store = createStore();
+  const srv = await startServer(store, OWNER);
+  const ip = `203.0.113.${Math.floor(Math.random() * 200) + 20}`;
+  const headers = { "X-Forwarded-For": ip };
+  try {
+    const stream = await fetch(`${srv.base}/api/agent/stream`, { headers: { "X-Forwarded-For": ip } });
+    assert.equal(stream.status, 401);
+    const hb = await req(srv.base, "/api/agent/heartbeat", {
+      method: "POST",
+      headers,
+      bearer: "sifi_host_invalid",
+      body: { agent_version: "0.1.0" },
+    });
+    assert.equal(hb.status, 401);
+
+    let sawRateLimit = false;
+    for (let i = 0; i < 12; i += 1) {
+      const res = await req(srv.base, "/api/agent/enroll", {
+        method: "POST",
+        headers,
+        body: { enrollment_token: `sifi_tok_${"a".repeat(43)}`, host_uid: `probe-${i}`, hostname: "probe-01" },
+      });
+      if (res.status === 429) {
+        sawRateLimit = true;
+        assert.equal(res.body.error, "rate_limited");
+        break;
+      }
+      assert.equal(res.status, 401);
+      assert.equal(res.body.error, "invalid_token");
+      assert.equal(res.body.message, "Invalid token.");
+    }
+    assert.equal(sawRateLimit, true);
   } finally {
     await srv.close();
   }

@@ -138,6 +138,10 @@ export function App() {
       !window.location.hostname.endsWith(".netlify.app");
     return apiProxyConfigured ? window.location.origin : "";
   }, []);
+  const installCommand = useMemo(() => {
+    const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+    return (env?.VITE_SIFI_INSTALL_COMMAND || "").trim();
+  }, []);
 
   function clearAuthState() {
     sessionStorage.removeItem(TOKEN_KEY);
@@ -597,7 +601,7 @@ export function App() {
         typeof data.enroll_command === "string"
           ? data.enroll_command
           : enrollOrigin
-            ? `sudo sifi-agent enroll --server ${enrollOrigin} --token ${data.token}`
+            ? `sudo sifi-agent enroll --server ${enrollOrigin}`
             : "";
       setRevealedEnrollmentToken({ token: data.token, enroll_command: enrollCommand });
       setTokenModalOpen(false);
@@ -1076,6 +1080,32 @@ export function App() {
         {tab === "channels" && (
           <div className="space-y-6">
             <section className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
+              <div className="border-b border-[#e2e8f0] px-5 py-4">
+                <h3 className="font-display text-sm font-semibold text-slate-900">Server setup</h3>
+                <p className="mt-1 text-xs text-slate-500">Install the signed agent package, then enroll with the token created below pasted at the hidden prompt.</p>
+              </div>
+              <div className="space-y-4 px-5 py-4">
+                {installCommand && (
+                  <div>
+                    <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-500">1. Signed install command</p>
+                    <div className="mt-1 flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <code className="block flex-1 overflow-x-auto rounded-sm border border-slate-200 bg-slate-50 px-3 py-2 font-mono-ui text-xs text-slate-900">{installCommand}</code>
+                      <button type="button" onClick={() => void copyText(installCommand, "Install command")} className="rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Copy</button>
+                    </div>
+                  </div>
+                )}
+                <div>
+                  <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-500">{installCommand ? "2. Enroll this host" : "Enroll this host"}</p>
+                  <div className="mt-1 flex flex-col gap-2 sm:flex-row sm:items-center">
+                    <code className="block flex-1 overflow-x-auto rounded-sm border border-slate-200 bg-slate-50 px-3 py-2 font-mono-ui text-xs text-slate-900">sudo sifi-agent enroll</code>
+                    <button type="button" onClick={() => void copyText("sudo sifi-agent enroll", "Enroll command")} className="rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Copy</button>
+                  </div>
+                  <p className="mt-1 text-xs text-slate-500">Prompts hidden for your enrollment token and starts sifi.service after verification. {enrollOrigin ? `API origin: ${enrollOrigin}` : "Default API origin: https://sifi-system.onrender.com"}</p>
+                </div>
+              </div>
+            </section>
+
+            <section className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
               <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#e2e8f0] px-5 py-4">
                 <div>
                   <h3 className="font-display text-sm font-semibold text-slate-900">Enrollment keys</h3>
@@ -1100,14 +1130,14 @@ export function App() {
                     </div>
                     {revealedEnrollmentToken.enroll_command && (
                       <>
-                        <p className="mt-3 text-[11px] font-medium uppercase tracking-[0.06em] text-amber-900">Enroll command</p>
+                        <p className="mt-3 text-[11px] font-medium uppercase tracking-[0.06em] text-amber-900">Enroll command (prompts for token)</p>
                         <div className="mt-1 flex flex-col gap-2 sm:flex-row sm:items-center">
                           <code className="block flex-1 overflow-x-auto rounded-sm border border-amber-200 bg-white px-3 py-2 font-mono-ui text-xs text-slate-900">{revealedEnrollmentToken.enroll_command}</code>
                           <button onClick={() => void copyText(revealedEnrollmentToken.enroll_command, "Enroll command")} className="rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Copy</button>
                         </div>
                       </>
                     )}
-                    <p className="mt-2 text-xs text-amber-800">Shown once. Revoking or expiring this key disconnects all servers enrolled under it.</p>
+                    <p className="mt-2 text-xs text-amber-800">Copy the token now and paste it at the hidden prompt. Revoking or expiring this key disconnects all servers enrolled under it.</p>
                   </div>
                 )}
 

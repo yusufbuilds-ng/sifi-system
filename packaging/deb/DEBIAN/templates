@@ -1,13 +1,1 @@
-Template: sifi-agent/server-url
-Type: string
-Default:
-Description: Sifi Node BFF API origin for agent enrollment
- Set to the Node BFF ingress/API origin (for example https://sifi.example.com),
- not the static web origin unless it proxies /api.
-
-Template: sifi-agent/enrollment-token
-Type: string
-Default:
-Description: Tenant enrollment token for sifi-agent
-  Optional pre-seeded token. Leave empty to enroll later with
-  sudo sifi-agent enroll --server <NODE_BFF_ORIGIN> --token <ENROLLMENT_TOKEN>.
+# No debconf prompts during install; enroll interactively with `sudo sifi-agent enroll`.

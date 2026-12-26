@@ -16,7 +16,7 @@ fi
 
 mkdir -p "$OUT_DIR"
 rm -rf "$STAGE"
-mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/local/bin" "$STAGE/lib/systemd/system" "$STAGE/opt/sifi" "$STAGE/etc/sifi-agent"
+mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/local/bin" "$STAGE/lib/systemd/system" "$STAGE/etc/sifi-agent"
 
 if [ -n "${SIFI_AGENT_BIN:-}" ]; then
   install -m 0755 "$SIFI_AGENT_BIN" "$STAGE/usr/local/bin/sifi-agent"
@@ -26,15 +26,13 @@ else
 fi
 ln -sf sifi-agent "$STAGE/usr/local/bin/sifi-aws-agent"
 
-install -m 0644 "$DEB_DIR/lib/systemd/system/sifi.service" "$STAGE/lib/systemd/system/sifi.service"
-install -m 0644 "$DEB_DIR/opt/sifi/docker-compose.selfhost.yml" "$STAGE/opt/sifi/docker-compose.selfhost.yml"
-install -m 0600 "$DEB_DIR/opt/sifi/.env.example" "$STAGE/opt/sifi/.env.example"
+install -m 0644 "$ROOT/packaging/systemd/sifi.service" "$STAGE/lib/systemd/system/sifi.service"
 
 install -m 0644 "$DEB_DIR/DEBIAN/control" "$STAGE/DEBIAN/control"
 install -m 0755 "$DEB_DIR/DEBIAN/postinst" "$STAGE/DEBIAN/postinst"
 install -m 0644 "$DEB_DIR/DEBIAN/conffiles" "$STAGE/DEBIAN/conffiles"
 install -m 0644 "$DEB_DIR/DEBIAN/templates" "$STAGE/DEBIAN/templates"
-install -m 0640 /dev/null "$STAGE/etc/sifi-agent/agent.env"
+install -m 0600 /dev/null "$STAGE/etc/sifi-agent/agent.env"
 
 dpkg-deb --build --root-owner-group "$STAGE" "$OUT_DIR/${PKG_NAME}.deb"
 echo "built: $OUT_DIR/${PKG_NAME}.deb"

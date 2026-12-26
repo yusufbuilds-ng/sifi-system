@@ -119,7 +119,8 @@ class HostInventoryTests(unittest.TestCase):
     def test_no_host_enrolled_returns_enroll_hint(self):
         answer = host_inventory.answer_host_question("What OS is the server running?", [])
         self.assertIn("No host is enrolled to this workspace yet", answer)
-        self.assertIn("sudo sifi-agent enroll --server <NODE_BFF_ORIGIN> --token <ENROLLMENT_TOKEN>", answer)
+        self.assertIn("sudo sifi-agent enroll", answer)
+        self.assertIn("hidden prompt", answer)
 
     def test_security_question_is_grounded_and_bounded(self):
         answer = host_inventory.answer_host_question("What security flaws or hardening issues exist?", [HOST_ROW])

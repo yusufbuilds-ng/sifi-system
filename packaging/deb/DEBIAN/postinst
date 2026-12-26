@@ -1,98 +1,27 @@
 #!/bin/sh
 set -e
 
+export DEBIAN_FRONTEND=noninteractive
 ROOT_PREFIX="${SIFI_TEST_ROOT:-}"
 ETC_AGENT="$ROOT_PREFIX/etc/sifi-agent"
-VAR_AGENT="$ROOT_PREFIX/var/lib/sifi-agent"
-ETC_SIFI="$ROOT_PREFIX/etc/sifi"
+ENV_FILE="$ETC_AGENT/agent.env"
 
-# System users/groups for agent lease (root:sifi-agent) and self-host stack (root:sifi)
 if ! getent group sifi-agent >/dev/null 2>&1; then
   groupadd --system sifi-agent >/dev/null 2>&1 || true
 fi
-if ! getent passwd sifi-agent >/dev/null 2>&1; then
-  useradd --system --no-create-home --shell /usr/sbin/nologin --gid sifi-agent sifi-agent >/dev/null 2>&1 || true
-fi
-if ! getent passwd sifi >/dev/null 2>&1; then
-  useradd --system --no-create-home --shell /usr/sbin/nologin --user-group sifi >/dev/null 2>&1 || true
-fi
 
-mkdir -p "$ETC_AGENT" "$VAR_AGENT" "$ETC_SIFI"
-chmod 0750 "$ETC_AGENT" "$VAR_AGENT" "$ETC_SIFI" || true
-chown root:sifi-agent "$ETC_AGENT" "$VAR_AGENT" 2>/dev/null || true
-chown root:sifi "$ETC_SIFI" 2>/dev/null || true
+mkdir -p "$ETC_AGENT"
+chown root:root "$ETC_AGENT" 2>/dev/null || true
+chmod 0750 "$ETC_AGENT" || true
 
-if [ ! -f "$ETC_AGENT/agent.env" ]; then
-  install -m 0640 /dev/null "$ETC_AGENT/agent.env"
-  chown root:sifi-agent "$ETC_AGENT/agent.env" 2>/dev/null || true
-  chmod 0640 "$ETC_AGENT/agent.env" || true
+if [ ! -f "$ENV_FILE" ]; then
+  install -m 0600 /dev/null "$ENV_FILE"
 fi
-if [ ! -f "$ETC_SIFI/.env" ] && [ -f "$ROOT_PREFIX/opt/sifi/.env.example" ]; then
-  install -m 0600 "$ROOT_PREFIX/opt/sifi/.env.example" "$ETC_SIFI/.env"
-  chown root:sifi "$ETC_SIFI/.env" 2>/dev/null || true
-fi
-if [ ! -f "$ETC_SIFI/credentials.json" ]; then
-  printf '%s\n' '{"enrolled":false}' > "$ETC_SIFI/credentials.json"
-  chown root:sifi "$ETC_SIFI/credentials.json" 2>/dev/null || true
-  chmod 0640 "$ETC_SIFI/credentials.json" || true
-fi
-
-SERVER_URL=""
-ENROLL_TOKEN=""
-if [ "$(id -u)" = "0" ] && [ -f /usr/share/debconf/confmodule ] && . /usr/share/debconf/confmodule 2>/dev/null; then
-  db_get sifi-agent/server-url 2>/dev/null || true
-  SERVER_URL="$RET"
-  db_get sifi-agent/enrollment-token 2>/dev/null || true
-  ENROLL_TOKEN="$RET"
-  db_stop 2>/dev/null || true
-fi
-if [ -z "$SERVER_URL" ]; then
-  SERVER_URL="${SIFI_SERVER_URL:-}"
-fi
-if [ -z "$ENROLL_TOKEN" ]; then
-  ENROLL_TOKEN="${SIFI_ENROLLMENT_TOKEN:-}"
-fi
-
-# Never clobber an existing per-host lease on upgrade.
-if grep -q '^SIFI_AGENT_HOST_SECRET=' "$ETC_AGENT/agent.env" 2>/dev/null; then
-  ENROLL_TOKEN=""
-fi
-
-AGENT_BIN=""
-for candidate in sifi-agent sifi-aws-agent /usr/local/bin/sifi-agent /usr/local/bin/sifi-aws-agent /usr/bin/sifi-agent /usr/bin/sifi-aws-agent; do
-  if [ -x "$candidate" ] || command -v "$candidate" >/dev/null 2>&1; then
-    AGENT_BIN="$candidate"
-    break
-  fi
-done
-
-if [ -n "$AGENT_BIN" ]; then
-  "$AGENT_BIN" probe --pretty --write "$VAR_AGENT/probe.json" >/dev/null 2>&1 || true
-  if [ -s "$VAR_AGENT/probe.json" ]; then
-    chown root:sifi-agent "$VAR_AGENT/probe.json" || true
-    chmod 0640 "$VAR_AGENT/probe.json" || true
-    cp "$VAR_AGENT/probe.json" "$ETC_SIFI/probe.json" 2>/dev/null || true
-    chown root:sifi "$ETC_SIFI/probe.json" 2>/dev/null || true
-    chmod 0640 "$ETC_SIFI/probe.json" 2>/dev/null || true
-  fi
-
-  if [ -n "$SERVER_URL" ] && [ -n "$ENROLL_TOKEN" ]; then
-    if SIFI_ENROLLMENT_TOKEN="$ENROLL_TOKEN" "$AGENT_BIN" enroll --server "$SERVER_URL" --probe-out "$VAR_AGENT/probe.json" >/dev/null 2>&1; then
-      echo "sifi-agent: enrolled with ${SERVER_URL}"
-    else
-      echo "sifi-agent: enrollment failed; run the enroll command below" >&2
-    fi
-  fi
-fi
-
-if ! grep -q '^SIFI_AGENT_HOST_SECRET=' "$ETC_AGENT/agent.env" 2>/dev/null; then
-  echo "sifi-agent: to enroll this host, run:"
-  echo "  sudo sifi-agent enroll --server ${SERVER_URL:-<NODE_BFF_ORIGIN>} --token <ENROLLMENT_TOKEN>"
-fi
+chown root:root "$ENV_FILE" 2>/dev/null || true
+chmod 0600 "$ENV_FILE" || true
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload >/dev/null 2>&1 || true
-  systemctl enable sifi.service >/dev/null 2>&1 || true
 fi
 
 exit 0

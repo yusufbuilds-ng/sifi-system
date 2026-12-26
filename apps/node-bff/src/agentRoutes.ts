@@ -152,9 +152,9 @@ function resolveEnrollOrigin(req: Request): string {
   return "";
 }
 
-function buildEnrollCommand(req: Request, rawToken: string): string | undefined {
+function buildEnrollCommand(req: Request): string | undefined {
   const origin = resolveEnrollOrigin(req);
-  return origin ? `sudo sifi-agent enroll --server ${origin} --token ${rawToken}` : undefined;
+  return origin ? `sudo sifi-agent enroll --server ${origin}` : undefined;
 }
 
 function actorFrom(req: IdentityRequest): TokenActor {
@@ -359,7 +359,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
         [tenantId, actor.userId || actor.email || "unknown", row.id, JSON.stringify({ name: parsed.name, token_prefix: token.prefix, expires_at: parsed.expiresAt })]
       );
       await client.query("COMMIT");
-      const enrollCommand = buildEnrollCommand(req, token.raw);
+      const enrollCommand = buildEnrollCommand(req);
       return res.status(201).json({
         ok: true,
         token: token.raw,
@@ -563,7 +563,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
         [tenantId, actor.userId || actor.email || "unknown", ins.rows[0].id, JSON.stringify({ name: "Enrollment token", token_prefix: token.prefix })]
       );
       await client.query("COMMIT");
-      const enrollCommand = buildEnrollCommand(req, token.raw);
+      const enrollCommand = buildEnrollCommand(req);
       return res.status(201).json({
         ok: true,
         status: "active",
@@ -668,14 +668,14 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
     const probeJson = sanitizeProbeJson(body.probe_json);
 
     if (typeof rawToken !== "string" || rawToken.trim().length === 0) {
-      return res.status(400).json({ error: "invalid_token", message: "Auth token is required." });
+      return res.status(401).json({ error: "invalid_token", message: "Invalid token." });
     }
     const enrollmentToken = rawToken.trim();
     if (!hostUid) {
       return res.status(400).json({ error: "invalid_request", message: "host_uid is required." });
     }
     if (!MULTI_ENROLL_TOKEN_RE.test(enrollmentToken) && !LEGACY_ENROLL_TOKEN_RE.test(enrollmentToken)) {
-      return res.status(401).json({ error: "invalid_token", message: "Auth token is invalid or revoked." });
+      return res.status(401).json({ error: "invalid_token", message: "Invalid token." });
     }
 
     await sweepExpiredKeys(db);
@@ -695,11 +695,11 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
       const state = inspected.rows[0];
       if (state?.revoked_at) {
         await client.query("ROLLBACK");
-        return res.status(401).json({ error: "enrollment_key_revoked", message: "This enrollment key has been revoked and all servers enrolled under it were disconnected." });
+        return res.status(401).json({ error: "invalid_token", message: "Invalid token." });
       }
       if (state?.expires_at && new Date(state.expires_at).getTime() <= Date.now()) {
         await client.query("ROLLBACK");
-        return res.status(401).json({ error: "enrollment_key_expired", message: "This enrollment key has expired and all servers enrolled under it were disconnected." });
+        return res.status(401).json({ error: "invalid_token", message: "Invalid token." });
       }
 
       const resolved = await client.query<{ token_id: string; tenant_id: string; reusable: boolean }>(
@@ -732,7 +732,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
 
       if (!tenantId) {
         await client.query("ROLLBACK");
-        return res.status(401).json({ error: "invalid_token", message: "Auth token is invalid or revoked." });
+        return res.status(401).json({ error: "invalid_token", message: "Invalid token." });
       }
       await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
 
@@ -749,7 +749,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
       }
       if (!existing.rows[0] && !(await checkHostPlanLimit(client, tenantId))) {
         await client.query("ROLLBACK");
-        return res.status(403).json({ error: "plan_host_limit", message: "Host enrollment limit reached for your plan." });
+        return res.status(403).json({ error: "invalid_token", message: "Invalid token." });
       }
 
       const hostSecret = `sifi_host_${crypto.randomBytes(32).toString("base64url")}`;

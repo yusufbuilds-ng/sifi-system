@@ -5,10 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=sifi
-Group=sifi
-EnvironmentFile=-/etc/sifi/.env
-ExecStart=/usr/local/bin/sifi-agent --credentials /etc/sifi/credentials.json run --heartbeat-seconds 60
+EnvironmentFile=-/etc/sifi-agent/agent.env
+ExecStart=/usr/local/bin/sifi-agent --env-file /etc/sifi-agent/agent.env run --heartbeat-seconds 60
 Restart=on-failure
 RestartSec=10
 NoNewPrivileges=true

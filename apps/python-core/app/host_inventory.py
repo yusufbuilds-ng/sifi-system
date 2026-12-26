@@ -16,7 +16,7 @@ HOST_FIELDS = (
 
 ENROLL_HINT = (
     "No host is enrolled to this workspace yet. "
-    "Enroll a server with `sudo sifi-agent enroll --server <NODE_BFF_ORIGIN> --token <ENROLLMENT_TOKEN>` "
+    "Enroll a server with `sudo sifi-agent enroll` and paste your enrollment token at the hidden prompt. "
     "and its host inventory will appear here."
 )
 

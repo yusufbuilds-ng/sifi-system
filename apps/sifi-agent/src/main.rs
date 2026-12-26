@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -66,7 +66,7 @@ enum Commands {
         /// Base URL of the Sifi Node BFF ingress/API origin
         #[arg(long = "server", alias = "api-url")]
         server: Option<String>,
-        /// Enrollment token (or SIFI_ENROLLMENT_TOKEN env; hidden prompt/stdin otherwise)
+        /// Enrollment token (or SIFI_ENROLL_TOKEN env; hidden prompt otherwise)
         #[arg(long)]
         token: Option<String>,
         /// Path for the per-host lease file (default /etc/sifi-agent/agent.env)
@@ -247,8 +247,6 @@ struct EnrollResponse {
     host_uid: Option<String>,
     host_secret: Option<String>,
     enrollment_key_id: Option<String>,
-    error: Option<String>,
-    message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1327,7 +1325,7 @@ fn write_lease_env(path: &Path, lease: &Lease) -> Result<(), String> {
     if let Some(reason) = &lease.revoked_reason {
         body.push_str(&format!("SIFI_AGENT_REVOKED_REASON={}\n", shell_quote(reason)));
     }
-    atomic_write(path, body.as_bytes(), 0o640, "sifi-agent")
+    atomic_write(path, body.as_bytes(), 0o600, "root")
 }
 
 fn load_lease(env_path: &Path) -> Result<Lease, String> {
@@ -1388,28 +1386,41 @@ fn is_valid_token_format(token: &str) -> bool {
     false
 }
 
-fn read_token(arg: Option<String>) -> Result<String, String> {
-    let raw = if let Some(t) = arg {
-        t
-    } else if let Ok(t) = std::env::var("SIFI_ENROLLMENT_TOKEN") {
-        t
-    } else if std::env::var("DEBIAN_FRONTEND").as_deref() == Ok("noninteractive") {
-        return Err("Auth token is required (set SIFI_ENROLLMENT_TOKEN or pass --token).".to_string());
-    } else if atty_stdin() {
-        rpassword::prompt_password("Enrollment token: ").map_err(|e| format!("could not read token: {e}"))?
+const DEFAULT_SERVER_URL: &str = "https://sifi-system.onrender.com";
+
+fn env_enroll_token() -> Option<String> {
+    std::env::var("SIFI_ENROLL_TOKEN")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("SIFI_ENROLLMENT_TOKEN")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+}
+
+fn resolve_token_arg(arg: Option<String>, env_token: Option<String>, interactive: bool) -> Result<String, String> {
+    let v = if let Some(t) = arg {
+        t.trim().to_string()
+    } else if let Some(t) = env_token {
+        t.trim().to_string()
+    } else if interactive {
+        rpassword::prompt_password("Enrollment token: ")
+            .map_err(|e| format!("could not read token: {e}"))?
+            .trim()
+            .to_string()
     } else {
-        let mut buf = String::new();
-        io::stdin().read_to_string(&mut buf).map_err(|e| format!("could not read token: {e}"))?;
-        buf
+        return Err("invalid token (pass --token or set SIFI_ENROLL_TOKEN)".to_string());
     };
-    let v = raw.trim().to_string();
-    if v.is_empty() {
-        return Err("Auth token is required.".to_string());
-    }
-    if !is_valid_token_format(&v) {
-        return Err("Auth token is invalid or revoked.".to_string());
+    if v.is_empty() || !is_valid_token_format(&v) {
+        return Err("invalid token".to_string());
     }
     Ok(v)
+}
+
+fn read_token(arg: Option<String>) -> Result<String, String> {
+    let interactive = std::env::var("DEBIAN_FRONTEND").as_deref() != Ok("noninteractive") && atty_stdin();
+    resolve_token_arg(arg, env_enroll_token(), interactive)
 }
 
 fn atty_stdin() -> bool {
@@ -1419,7 +1430,7 @@ fn atty_stdin() -> bool {
 fn normalize_server(server: Option<String>) -> Result<String, String> {
     let raw = server
         .or_else(|| std::env::var("SIFI_SERVER_URL").ok())
-        .unwrap_or_default();
+        .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
     let mut api = raw.trim().trim_end_matches('/').to_string();
     if api.is_empty() {
         return Err("Server URL is required (Node BFF origin).".to_string());
@@ -1435,7 +1446,7 @@ fn normalize_server(server: Option<String>) -> Result<String, String> {
     Ok(api)
 }
 
-fn post_json<T: for<'de> Deserialize<'de>>(url: &str, body: &Value, bearer: Option<&str>) -> Result<T, String> {
+fn post_json_raw(url: &str, body: &Value, bearer: Option<&str>) -> Result<(u16, String), String> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(20))
@@ -1454,15 +1465,20 @@ fn post_json<T: for<'de> Deserialize<'de>>(url: &str, body: &Value, bearer: Opti
             format!("network error: {e}")
         }
     })?;
-    let status = resp.status();
+    let status = resp.status().as_u16();
     let text = resp.text().unwrap_or_default();
-    if !status.is_success() {
+    Ok((status, text))
+}
+
+fn post_json<T: for<'de> Deserialize<'de>>(url: &str, body: &Value, bearer: Option<&str>) -> Result<T, String> {
+    let (status, text) = post_json_raw(url, body, bearer)?;
+    if !(200..300).contains(&status) {
         if let Ok(err) = serde_json::from_str::<ApiErrorResponse>(&text) {
             let code = err.error.unwrap_or_else(|| "request_failed".to_string());
             let msg = err.message.unwrap_or_else(|| "Request failed.".to_string());
             return Err(format!("[{code}]: {msg}"));
         }
-        return Err(format!("[http_{}]: Request failed. Please try again.", status.as_u16()));
+        return Err(format!("[http_{}]: Request failed. Please try again.", status));
     }
     serde_json::from_str(&text).map_err(|_| "invalid server response".to_string())
 }
@@ -1544,23 +1560,28 @@ fn cmd_enroll(
         "agent_version": probe.agent_version,
         "probe_json": probe,
     });
-    let resp: EnrollResponse = post_json(&url, &body, None)?;
+    let (status, text) = post_json_raw(&url, &body, None)?;
+    if status == 401 || status == 403 {
+        return Err("invalid token".to_string());
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("[http_{}]: Enrollment failed. Please try again.", status));
+    }
+    let resp: EnrollResponse = serde_json::from_str(&text).map_err(|_| "invalid token".to_string())?;
     if resp.ok != Some(true) {
-        let code = resp.error.unwrap_or_else(|| "enrollment_failed".to_string());
-        let msg = resp.message.unwrap_or_else(|| "Enrollment failed.".to_string());
-        return Err(format!("[{code}]: {msg}"));
+        return Err("invalid token".to_string());
     }
     let lease = Lease {
         api_url: api,
-        tenant_id: resp.tenant_id.ok_or("invalid server response: missing tenant_id")?,
-        host_id: resp.host_id.ok_or("invalid server response: missing host_id")?,
-        host_uid: resp.host_uid.ok_or("invalid server response: missing host_uid")?,
-        host_secret: resp.host_secret.ok_or("invalid server response: missing host_secret")?,
+        tenant_id: resp.tenant_id.ok_or("invalid token")?,
+        host_id: resp.host_id.ok_or("invalid token")?,
+        host_uid: resp.host_uid.ok_or("invalid token")?,
+        host_secret: resp.host_secret.ok_or("invalid token")?,
         probe_path: probe_path.to_string_lossy().to_string(),
         enrollment_key_id: resp.enrollment_key_id,
         revoked_reason: None,
     };
-    validate_lease(&lease)?;
+    validate_lease(&lease).map_err(|_| "invalid token".to_string())?;
     let dest = env_out.unwrap_or(default_env);
     write_lease_env(dest, &lease)?;
     if !no_heartbeat {
@@ -1570,6 +1591,7 @@ fn cmd_enroll(
         });
         let _: Value = post_json(&format!("{}/api/agent/heartbeat", lease.api_url), &hb, Some(&lease.host_secret))?;
     }
+    restart_agent_service()?;
     println!(
         "{}",
         serde_json::json!({
@@ -1586,6 +1608,24 @@ fn cmd_enroll(
 
 fn lease_host_version(probe: &ProbeReport) -> String {
     probe.agent_version.clone()
+}
+
+fn restart_agent_service() -> Result<(), String> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+    match Command::new("systemctl").args(["restart", "sifi.service"]).output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(format!(
+            "could not start sifi.service: {}",
+            redact_evidence(&String::from_utf8_lossy(&out.stderr))
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            eprintln!("note: systemctl not found; sifi.service was not restarted");
+            Ok(())
+        }
+        Err(e) => Err(format!("could not start sifi.service: {e}")),
+    }
 }
 
 fn cmd_status(env_path: &Path) -> Result<(), String> {
@@ -1754,7 +1794,7 @@ mod tests {
             revoked_reason: None,
         };
         write_lease_env(&path, &lease).unwrap();
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         let loaded = parse_env_file(&path).unwrap();
         assert_eq!(loaded.host_secret, lease.host_secret);
         assert_eq!(loaded.api_url, lease.api_url);
@@ -1829,5 +1869,20 @@ mod tests {
     fn server_normalization_strips_api_suffix() {
         assert_eq!(normalize_server(Some("https://sifi-system.onrender.com/api/".to_string())).unwrap(), "https://sifi-system.onrender.com");
         assert!(normalize_server(Some("ftp://bad".to_string())).is_err());
+    }
+
+    #[test]
+    fn server_defaults_to_public_bff_origin() {
+        assert_eq!(normalize_server(None).unwrap(), DEFAULT_SERVER_URL);
+    }
+
+    #[test]
+    fn token_resolution_requires_noninteractive_token() {
+        let valid = format!("sifi_tok_{}", "a".repeat(43));
+        assert_eq!(resolve_token_arg(Some(valid.clone()), Some("ignored".to_string()), false).unwrap(), valid);
+        assert_eq!(resolve_token_arg(None, Some(valid.clone()), false).unwrap(), valid);
+        assert_eq!(resolve_token_arg(None, Some(valid.clone()), true).unwrap(), valid);
+        assert_eq!(resolve_token_arg(None, None, false).unwrap_err(), "invalid token (pass --token or set SIFI_ENROLL_TOKEN)");
+        assert!(resolve_token_arg(None, None, true).is_err());
     }
 }
