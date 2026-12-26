@@ -116,17 +116,41 @@ function asString(value: unknown, max = 256): string | null {
   return v.slice(0, max);
 }
 
-function sanitizeProbeJson(input: unknown): Record<string, unknown> {
+function redactProbeString(value: string, limit = 2000): string {
+  return value
+    .replace(/sifi_tok_[A-Za-z0-9_-]{20,}/g, "sifi_tok_<redacted>")
+    .replace(/sifi_host_[A-Za-z0-9_-]{20,}/g, "sifi_host_<redacted>")
+    .replace(/sifi_enroll_[A-Za-z0-9_-]{20,}/g, "sifi_enroll_<redacted>")
+    .replace(/\b(token|secret|password|api[_-]?key|authorization|bearer)\s*[=:]\s*\S+/gi, "$1=<redacted>")
+    .slice(0, limit);
+}
+
+function sanitizeProbeJson(input: unknown, depth = 0): Record<string, unknown> {
+  if (depth >= 6) return {};
   const src = asObject(input);
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(src)) {
-    if (/secret|token|password|api[_-]?key|private|env/i.test(k)) continue;
-    if (typeof v === "string") out[k] = v.slice(0, 2000);
+  for (const [k, v] of Object.entries(src).slice(0, 100)) {
+    if (/secret|token|password|api[_-]?key|private|env|enrollment_token/i.test(k)) continue;
+    if (typeof v === "string") out[k] = redactProbeString(v);
     else if (typeof v === "number" || typeof v === "boolean" || v === null) out[k] = v;
-    else if (Array.isArray(v)) out[k] = v.slice(0, 200).map((x) => (typeof x === "string" ? x.slice(0, 500) : x));
-    else if (v && typeof v === "object") out[k] = sanitizeProbeJson(v);
+    else if (Array.isArray(v)) {
+      out[k] = v.slice(0, 200).map((x) =>
+        typeof x === "string" ? redactProbeString(x, 500) : x && typeof x === "object" ? sanitizeProbeJson(x, depth + 1) : x
+      );
+    } else if (v && typeof v === "object") out[k] = sanitizeProbeJson(v, depth + 1);
   }
   return out;
+}
+
+function resolveEnrollOrigin(req: Request): string {
+  const configured = (process.env.NODE_BFF_ORIGIN || process.env.SIFI_PUBLIC_API_ORIGIN || "").trim().replace(/\/+$/, "");
+  if (configured) return configured;
+  const host = String(req.header("x-forwarded-host") || req.header("host") || "").split(",")[0].trim();
+  if (host && !host.includes("netlify.app")) {
+    const proto = String(req.header("x-forwarded-proto") || "").split(",")[0].trim() || req.protocol || "https";
+    return `${proto}://${host}`;
+  }
+  return "<NODE_BFF_ORIGIN>";
 }
 
 function actorFrom(req: IdentityRequest): TokenActor {
@@ -149,17 +173,125 @@ async function checkHostPlanLimit(client: Client, tenantId: string): Promise<boo
   return Number(count.rows[0]?.n || "0") < limit;
 }
 
-async function resolveHostFromBearer(db: DbLike, req: Request): Promise<{ hostId: string; tenantId: string; hostUid: string } | null> {
+interface HostLease {
+  hostId: string;
+  tenantId: string;
+  hostUid: string;
+}
+
+type LeaseResolution =
+  | { ok: true; host: HostLease }
+  | { ok: false; status: number; body: Record<string, unknown> };
+
+const hostStreams = new Map<string, Set<Response>>();
+
+function registerHostStream(hostId: string, res: Response): () => void {
+  let set = hostStreams.get(hostId);
+  if (!set) {
+    set = new Set();
+    hostStreams.set(hostId, set);
+  }
+  set.add(res);
+  return () => {
+    const cur = hostStreams.get(hostId);
+    if (!cur) return;
+    cur.delete(res);
+    if (cur.size === 0) hostStreams.delete(hostId);
+  };
+}
+
+function disconnectHostStreams(hostIds: string[], reason: string): number {
+  const unique = [...new Set(hostIds.filter(Boolean))];
+  let closed = 0;
+  for (const hostId of unique) {
+    const set = hostStreams.get(hostId);
+    if (!set) continue;
+    hostStreams.delete(hostId);
+    for (const res of set) {
+      try {
+        if (!res.writableEnded) {
+          res.write(`event: revoked\ndata: ${JSON.stringify({ host_id: hostId, reason })}\n\n`);
+          res.end();
+          closed += 1;
+        }
+      } catch {
+        // stream already closed by client/transport
+      }
+    }
+  }
+  return closed;
+}
+
+async function expireHostLeases(db: DbLike, reason = "enrollment_key_expired"): Promise<string[]> {
+  try {
+    const r = await db.query<{ host_id: string }>("SELECT host_id FROM public.expire_hosts_for_enrollment_keys()");
+    const ids = r.rows.map((row) => String(row.host_id));
+    if (ids.length > 0) disconnectHostStreams(ids, reason);
+    return ids;
+  } catch (err) {
+    console.warn("[agent] expiry sweep failed", redactLogText(err));
+    return [];
+  }
+}
+
+async function sweepExpiredKeys(db: DbLike): Promise<void> {
+  await expireHostLeases(db);
+}
+
+export function startExpirySweeper(db: DbLike = getPool(), intervalMs = 60_000): () => void {
+  const timer = setInterval(() => {
+    void expireHostLeases(db);
+  }, intervalMs);
+  if (typeof timer.unref === "function") timer.unref();
+  return () => clearInterval(timer);
+}
+
+async function resolveHostLease(db: DbLike, req: Request): Promise<LeaseResolution> {
   const token = parseBearer(req);
-  if (!token.startsWith("sifi_host_")) return null;
+  if (!token.startsWith("sifi_host_")) {
+    return { ok: false, status: 401, body: { ok: false, error: "invalid_host_secret", message: "Invalid host lease." } };
+  }
+  await sweepExpiredKeys(db);
   const tokenHash = sha256Hex(token);
-  const r = await db.query<{ host_id: string; tenant_id: string; host_uid: string }>(
-    "SELECT host_id, tenant_id, host_uid FROM public.resolve_tenant_host_by_secret($1)",
+  const r = await db.query<{
+    host_id: string;
+    tenant_id: string;
+    host_uid: string;
+    active: boolean;
+    revoked_at: string | null;
+    revocation_reason: string | null;
+    key_revoked: boolean;
+    key_expired: boolean;
+  }>(
+    `SELECT host_id, tenant_id, host_uid, active, revoked_at, revocation_reason, key_revoked, key_expired
+     FROM public.resolve_tenant_host_lease($1)`,
     [tokenHash]
   );
   const row = r.rows[0];
-  if (!row) return null;
-  return { hostId: String(row.host_id), tenantId: String(row.tenant_id), hostUid: String(row.host_uid) };
+  if (!row) {
+    return { ok: false, status: 401, body: { ok: false, error: "invalid_host_secret", message: "Invalid host lease." } };
+  }
+  if (row.active === false) {
+    const reason = String(
+      row.revocation_reason ||
+      (row.key_revoked ? "enrollment_key_revoked" : row.key_expired ? "enrollment_key_expired" : row.revoked_at ? "host_revoked" : "host_inactive")
+    );
+    const error = reason === "enrollment_key_expired" ? "host_expired" : "host_revoked";
+    return {
+      ok: false,
+      status: 401,
+      body: {
+        ok: false,
+        error,
+        reason,
+        message: `Host lease disconnected (${reason}). Re-enroll with an active enrollment key.`,
+      },
+    };
+  }
+  return {
+    ok: true,
+    host: { hostId: String(row.host_id), tenantId: String(row.tenant_id), hostUid: String(row.host_uid) },
+  };
 }
 
 export function createAgentRouter(options: AgentRouterOptions = {}): Router {
@@ -177,7 +309,9 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
       const r = await client.query<EnrollmentTokenRow>(
         `SELECT t.id, t.tenant_id, t.name, t.token_prefix, t.created_by_user_id,
                 u.email AS created_by_email, t.created_by, t.created_at, t.last_used_at,
-                t.expires_at, t.revoked_at, t.enrollment_count, t.used_at, t.reusable
+                t.expires_at, t.revoked_at, t.enrollment_count, t.used_at, t.reusable,
+                (SELECT count(*)::int FROM public.tenant_hosts h
+                  WHERE h.tenant_id = t.tenant_id AND h.enrollment_key_id = t.id AND h.revoked_at IS NULL) AS connected_hosts
          FROM public.agent_enrollment_tokens t
          LEFT JOIN public.tenant_users u ON u.id = t.created_by_user_id
          WHERE t.tenant_id = $1::uuid
@@ -231,9 +365,9 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
         token: token.raw,
         token_prefix: token.prefix,
         token_masked: maskTokenPrefix(token.prefix),
-        enroll_command: `sudo sifi-aws-agent enroll --server <NODE_BFF_ORIGIN> --token ${token.raw}`,
+        enroll_command: `sudo sifi-agent enroll --server ${resolveEnrollOrigin(req)} --token ${token.raw}`,
         enrollment_token: serializeEnrollmentToken(auditable),
-        note: "Shown once. Revoking or expiring this key does not disconnect already-enrolled servers.",
+        note: "Shown once. Revoking or expiring this key immediately invalidates it and disconnects all servers enrolled under it.",
       });
     } catch (err) {
       await client.query("ROLLBACK").catch(() => {});
@@ -316,6 +450,11 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
         await client.query("ROLLBACK");
         return res.status(403).json({ ok: false, error: "forbidden" });
       }
+      const linkedHosts = await client.query<{ id: string; host_uid: string }>(
+        `SELECT id, host_uid FROM public.tenant_hosts
+         WHERE tenant_id = $1::uuid AND enrollment_key_id = $2::uuid AND revoked_at IS NULL`,
+        [tenantId, tokenId]
+      );
       const upd = await client.query<EnrollmentTokenRow>(
         `UPDATE public.agent_enrollment_tokens SET revoked_at = COALESCE(revoked_at, now())
          WHERE id = $1::uuid AND tenant_id = $2::uuid
@@ -323,16 +462,41 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
                    expires_at, revoked_at, enrollment_count, used_at, reusable`,
         [tokenId, tenantId]
       );
+      const disconnect = await client.query<{ disconnected_hosts: number }>(
+        "SELECT public.revoke_hosts_for_enrollment_key($1::uuid, 'enrollment_key_revoked') AS disconnected_hosts",
+        [tokenId]
+      );
+      const disconnectedHostCount = Number(disconnect.rows[0]?.disconnected_hosts ?? linkedHosts.rows.length);
+      const disconnectedHostIds = linkedHosts.rows.map((h) => String(h.id));
       await client.query(
         `INSERT INTO public.audit_logs (tenant_id, actor_type, actor_id, action, resource_type, resource_id, payload)
          VALUES ($1::uuid, 'user', $2, 'agent_enrollment_token_revoked', 'agent_enrollment_token', $3::uuid, $4::jsonb)`,
-        [tenantId, actor.userId || actor.email || "unknown", tokenId, JSON.stringify({ name: row.name, token_prefix: row.token_prefix })]
+        [tenantId, actor.userId || actor.email || "unknown", tokenId, JSON.stringify({
+          name: row.name,
+          token_prefix: row.token_prefix,
+          disconnected_hosts: disconnectedHostCount,
+          disconnected_host_ids: disconnectedHostIds,
+        })]
       );
+      for (const hostId of disconnectedHostIds) {
+        await client.query(
+          `INSERT INTO public.audit_logs (tenant_id, actor_type, actor_id, action, resource_type, resource_id, payload)
+           VALUES ($1::uuid, 'user', $2, 'agent_host_disconnected', 'tenant_host', $3::uuid, $4::jsonb)`,
+          [tenantId, actor.userId || actor.email || "unknown", hostId, JSON.stringify({
+            enrollment_key_id: tokenId,
+            reason: "enrollment_key_revoked",
+          })]
+        );
+      }
       await client.query("COMMIT");
+      const closedStreams = disconnectHostStreams(disconnectedHostIds, "enrollment_key_revoked");
       return res.json({
         ok: true,
         enrollment_token: serializeEnrollmentToken({ ...upd.rows[0], created_by_email: row.created_by_email }),
-        note: "Already-enrolled servers remain connected via their own host credentials.",
+        disconnected_hosts: disconnectedHostCount,
+        disconnected_host_ids: disconnectedHostIds,
+        closed_streams: closedStreams,
+        note: "Key revoked immediately. All servers enrolled under this key are disconnected and must re-enroll.",
       });
     } catch (err) {
       await client.query("ROLLBACK").catch(() => {});
@@ -406,7 +570,8 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
         token_prefix: token.prefix,
         token_masked: maskTokenPrefix(token.prefix),
         created_at: ins.rows[0].created_at,
-        note: "Shown once. Existing enrollment tokens and already-enrolled servers remain active.",
+        enroll_command: `sudo sifi-agent enroll --server ${resolveEnrollOrigin(req)} --token ${token.raw}`,
+        note: "Shown once. Existing enrollment tokens and their enrolled servers remain active until revoked or expired.",
       });
     } catch (err) {
       await client.query("ROLLBACK").catch(() => {});
@@ -456,13 +621,15 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
     const tenantId = req.tenantId!;
     const limitRaw = Number(req.query?.limit ?? 50);
     const limit = Number.isFinite(limitRaw) ? Math.min(200, Math.max(1, Math.trunc(limitRaw))) : 50;
+    await sweepExpiredKeys(db);
     const client = await db.connect();
     try {
       await client.query("BEGIN");
       await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
       const r = await client.query(
         `SELECT id, host_uid, hostname, os_name, os_version, agent_version, probe_json,
-                last_heartbeat_at, last_probe_at, enrolled_at, revoked_at, created_at, updated_at
+                last_heartbeat_at, last_probe_at, enrolled_at, revoked_at, revocation_reason,
+                enrollment_key_id, created_at, updated_at
          FROM public.tenant_hosts
          WHERE tenant_id = $1::uuid
          ORDER BY created_at DESC
@@ -510,6 +677,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
       return res.status(401).json({ error: "invalid_token", message: "Auth token is invalid or revoked." });
     }
 
+    await sweepExpiredKeys(db);
     const client = await db.connect();
     try {
       const tokenHash = sha256Hex(enrollmentToken);
@@ -518,6 +686,20 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
       let tenantId: string | null = null;
       let multiTokenId: string | null = null;
       let legacyTokenId: string | null = null;
+
+      const inspected = await client.query<{ token_id: string; tenant_id: string; revoked_at: string | null; expires_at: string | null; reusable: boolean }>(
+        "SELECT token_id, tenant_id, revoked_at, expires_at, reusable FROM public.inspect_agent_enrollment_token($1)",
+        [tokenHash]
+      );
+      const state = inspected.rows[0];
+      if (state?.revoked_at) {
+        await client.query("ROLLBACK");
+        return res.status(401).json({ error: "enrollment_key_revoked", message: "This enrollment key has been revoked and all servers enrolled under it were disconnected." });
+      }
+      if (state?.expires_at && new Date(state.expires_at).getTime() <= Date.now()) {
+        await client.query("ROLLBACK");
+        return res.status(401).json({ error: "enrollment_key_expired", message: "This enrollment key has expired and all servers enrolled under it were disconnected." });
+      }
 
       const resolved = await client.query<{ token_id: string; tenant_id: string; reusable: boolean }>(
         "SELECT token_id, tenant_id, reusable FROM public.resolve_agent_enrollment_token($1)",
@@ -571,27 +753,29 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
 
       const hostSecret = `sifi_host_${crypto.randomBytes(32).toString("base64url")}`;
       const hostSecretHash = sha256Hex(hostSecret);
+      const enrollmentKeyId = multiTokenId || legacyTokenId || null;
 
       let hostId: string;
       if (existing.rows[0]?.id) {
         const upd = await client.query<{ id: string }>(
           `UPDATE public.tenant_hosts
            SET hostname = $3, os_name = $4, os_version = $5, agent_version = $6,
-               host_secret_hash = $7, probe_json = $8::jsonb, last_probe_at = now(),
+               host_secret_hash = $7, probe_json = $8::jsonb, enrollment_key_id = $9::uuid,
+               revocation_reason = NULL, last_probe_at = now(),
                last_heartbeat_at = now(), enrolled_at = now(), revoked_at = NULL, updated_at = now()
            WHERE id = $1::uuid AND tenant_id = $2::uuid
            RETURNING id`,
-          [existing.rows[0].id, tenantId, hostname, osName, osVersion, agentVersion, hostSecretHash, JSON.stringify(probeJson)]
+          [existing.rows[0].id, tenantId, hostname, osName, osVersion, agentVersion, hostSecretHash, JSON.stringify(probeJson), enrollmentKeyId]
         );
         hostId = String(upd.rows[0].id);
       } else {
         const ins = await client.query<{ id: string }>(
           `INSERT INTO public.tenant_hosts
              (tenant_id, host_uid, hostname, os_name, os_version, agent_version, host_secret_hash, probe_json,
-              last_probe_at, last_heartbeat_at)
-           VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8::jsonb, now(), now())
+              enrollment_key_id, last_probe_at, last_heartbeat_at)
+           VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::uuid, now(), now())
            RETURNING id`,
-          [tenantId, hostUid, hostname, osName, osVersion, agentVersion, hostSecretHash, JSON.stringify(probeJson)]
+          [tenantId, hostUid, hostname, osName, osVersion, agentVersion, hostSecretHash, JSON.stringify(probeJson), enrollmentKeyId]
         );
         hostId = String(ins.rows[0].id);
       }
@@ -622,6 +806,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
         host_id: hostId,
         host_uid: hostUid,
         host_secret: hostSecret,
+        enrollment_key_id: enrollmentKeyId,
         credential_path_hint: "/etc/sifi-agent/agent.env",
         probe_path_hint: "/var/lib/sifi-agent/probe.json",
       });
@@ -637,9 +822,45 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
     }
   });
 
+  router.get("/api/agent/lease", asyncRoute(async (req: Request, res) => {
+    const auth = await resolveHostLease(db, req);
+    if (!auth.ok) return res.status(auth.status).json(auth.body);
+    return res.json({ ok: true, host_id: auth.host.hostId, tenant_id: auth.host.tenantId, host_uid: auth.host.hostUid });
+  }));
+
+  router.get("/api/agent/stream", asyncRoute(async (req: Request, res) => {
+    const auth = await resolveHostLease(db, req);
+    if (!auth.ok) return res.status(auth.status).json(auth.body);
+    const host = auth.host;
+    res.status(200);
+    res.set({
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.flushHeaders?.();
+    res.write(`event: connected\ndata: ${JSON.stringify({ host_id: host.hostId, tenant_id: host.tenantId })}\n\n`);
+    const unregister = registerHostStream(host.hostId, res);
+    const keepAlive = setInterval(() => {
+      try {
+        if (!res.writableEnded) res.write(": keepalive\n\n");
+      } catch {
+        clearInterval(keepAlive);
+        unregister();
+      }
+    }, 25_000);
+    if (typeof keepAlive.unref === "function") keepAlive.unref();
+    req.on("close", () => {
+      clearInterval(keepAlive);
+      unregister();
+    });
+  }));
+
   router.post("/api/agent/heartbeat", asyncRoute(async (req: Request, res) => {
-    const host = await resolveHostFromBearer(db, req);
-    if (!host) return res.status(401).json({ ok: false, error: "invalid_host_secret" });
+    const auth = await resolveHostLease(db, req);
+    if (!auth.ok) return res.status(auth.status).json(auth.body);
+    const host = auth.host;
     const agentVersion = asString(req.body?.agent_version, 64);
     const hostname = asString(req.body?.hostname, 256);
     const client = await db.connect();
@@ -665,8 +886,9 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
   }));
 
   router.post("/api/agent/probe", asyncRoute(async (req: Request, res) => {
-    const host = await resolveHostFromBearer(db, req);
-    if (!host) return res.status(401).json({ ok: false, error: "invalid_host_secret" });
+    const auth = await resolveHostLease(db, req);
+    if (!auth.ok) return res.status(auth.status).json(auth.body);
+    const host = auth.host;
     const probeJson = sanitizeProbeJson(req.body?.probe_json);
     const agentVersion = asString(req.body?.agent_version, 64);
     const hostname = asString(req.body?.hostname, 256);

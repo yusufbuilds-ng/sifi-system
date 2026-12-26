@@ -32,36 +32,88 @@ function enrich(store, row) {
 }
 
 function makeDb(store) {
+  function tokenForHost(host) {
+    return host.enrollment_key_id
+      ? store.tokens.find((t) => t.id === host.enrollment_key_id)
+      : undefined;
+  }
+  function keyActive(token) {
+    return Boolean(token && !token.revoked_at && (!token.expires_at || new Date(token.expires_at) > new Date()));
+  }
+  function revokeHostsForToken(tokenId, reason) {
+    const ids = [];
+    for (const h of store.hosts) {
+      if (h.enrollment_key_id === tokenId && !h.revoked_at) {
+        h.revoked_at = new Date().toISOString();
+        h.revocation_reason = reason;
+        ids.push(h.id);
+      }
+    }
+    return ids;
+  }
   function query(sql, values = []) {
     const s = sql.replace(/\s+/g, " ").trim();
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(s) || s.startsWith("SELECT set_config(")) {
       return Promise.resolve({ rows: [], rowCount: 0 });
     }
+    if (s.includes("SELECT host_id FROM public.expire_hosts_for_enrollment_keys()")) {
+      const ids = [];
+      for (const t of store.tokens) {
+        if (t.expires_at && new Date(t.expires_at) <= new Date()) {
+          ids.push(...revokeHostsForToken(t.id, "enrollment_key_expired"));
+        }
+      }
+      return Promise.resolve({ rows: ids.map((host_id) => ({ host_id })), rowCount: ids.length });
+    }
+    if (s.includes("FROM public.resolve_tenant_host_lease")) {
+      const h = store.hosts.find((x) => x.host_secret_hash === values[0]);
+      if (!h) return Promise.resolve({ rows: [], rowCount: 0 });
+      const t = tokenForHost(h);
+      const keyExpired = Boolean(t?.expires_at && new Date(t.expires_at) <= new Date());
+      const keyRevoked = Boolean(t?.revoked_at);
+      const active = !h.revoked_at && (!t || keyActive(t));
+      return Promise.resolve({
+        rows: [{
+          host_id: h.id, tenant_id: h.tenant_id, host_uid: h.host_uid,
+          active,
+          revoked_at: h.revoked_at || null,
+          revocation_reason: h.revocation_reason || (keyExpired ? "enrollment_key_expired" : keyRevoked ? "enrollment_key_revoked" : null),
+          key_revoked: keyRevoked,
+          key_expired: keyExpired,
+        }],
+        rowCount: 1,
+      });
+    }
     if (s.includes("FROM public.agent_enrollment_tokens t") && s.includes("LEFT JOIN public.tenant_users")) {
       let rows = s.includes("WHERE t.id =")
         ? store.tokens.filter((t) => t.id === values[0] && t.tenant_id === values[1])
         : store.tokens.filter((t) => t.tenant_id === values[0]);
-      rows = rows.map((t) => enrich(store, t));
+      rows = rows.map((t) => ({
+        ...enrich(store, t),
+        connected_hosts: store.hosts.filter((h) => h.tenant_id === t.tenant_id && h.enrollment_key_id === t.id && !h.revoked_at).length,
+      }));
       rows.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
       return Promise.resolve({ rows, rowCount: rows.length });
+    }
+    if (s.includes("INSERT INTO public.agent_enrollment_tokens (tenant_id, created_by_user_id, token_hash, name, expires_at)")) {
+      const [tenant_id, created_by_user_id, token_hash, name, expires_at] = values;
+      const row = {
+        id: crypto.randomUUID(), tenant_id, name: name || null, token_prefix: token_hash.slice(0, 13),
+        token_hash, created_by_user_id: created_by_user_id || null, created_by: null,
+        created_at: new Date().toISOString(), last_used_at: null, expires_at: expires_at || null,
+        revoked_at: null, enrollment_count: 0, used_at: null, reusable: true,
+      };
+      store.tokens.push(row);
+      return Promise.resolve({ rows: [row], rowCount: 1 });
     }
     if (s.includes("INSERT INTO public.agent_enrollment_tokens")) {
       const [tenant_id, name, token_prefix, token_hash, created_by_user_id, created_by, expires_at] = values;
       const row = {
-        id: crypto.randomUUID(),
-        tenant_id,
-        name,
-        token_prefix,
-        token_hash,
-        created_by_user_id: created_by_user_id || null,
-        created_by: created_by || null,
-        created_at: new Date().toISOString(),
-        last_used_at: null,
-        expires_at: expires_at || null,
-        revoked_at: null,
-        enrollment_count: 0,
-        used_at: null,
-        reusable: s.includes("VALUES ($1::uuid, $2, $3, $4, $5::uuid, $6, $7, true)"),
+        id: crypto.randomUUID(), tenant_id, name, token_prefix, token_hash,
+        created_by_user_id: created_by_user_id || null, created_by: created_by || null,
+        created_at: new Date().toISOString(), last_used_at: null, expires_at: expires_at || null,
+        revoked_at: null, enrollment_count: 0, used_at: null,
+        reusable: s.includes(", true)") || s.includes("true)"),
       };
       store.tokens.push(row);
       return Promise.resolve({ rows: [row], rowCount: 1 });
@@ -71,10 +123,18 @@ function makeDb(store) {
       if (row) row.name = values[2];
       return Promise.resolve({ rows: row ? [row] : [], rowCount: row ? 1 : 0 });
     }
-    if (s.includes("UPDATE public.agent_enrollment_tokens SET revoked_at")) {
+    if (s.includes("UPDATE public.agent_enrollment_tokens SET revoked_at = COALESCE")) {
       const row = store.tokens.find((t) => t.id === values[0] && t.tenant_id === values[1]);
       if (row && !row.revoked_at) row.revoked_at = new Date().toISOString();
       return Promise.resolve({ rows: row ? [row] : [], rowCount: row ? 1 : 0 });
+    }
+    if (s.includes("SELECT id, host_uid FROM public.tenant_hosts") && s.includes("enrollment_key_id")) {
+      const rows = store.hosts.filter((h) => h.tenant_id === values[0] && h.enrollment_key_id === values[1] && !h.revoked_at);
+      return Promise.resolve({ rows, rowCount: rows.length });
+    }
+    if (s.includes("SELECT public.revoke_hosts_for_enrollment_key")) {
+      const ids = revokeHostsForToken(values[0], values[1] || "enrollment_key_revoked");
+      return Promise.resolve({ rows: [{ disconnected_hosts: ids.length }], rowCount: 1 });
     }
     if (s.includes("UPDATE public.agent_enrollment_tokens SET last_used_at = now(), enrollment_count")) {
       const row = store.tokens.find((t) => t.id === values[0] && t.tenant_id === values[1]);
@@ -94,16 +154,15 @@ function makeDb(store) {
       return Promise.resolve({ rows: [], rowCount: row ? 1 : 0 });
     }
     if (s.includes("INSERT INTO public.audit_logs")) {
-      const action = s.match(/'agent_enrollment_token_[a-z]+'/)?.[0]?.replaceAll("'", "");
-      const entry = {
+      const action = s.match(/'agent_[a-z_]+'/)?.[0]?.replaceAll("'", "");
+      store.audit.push({
         tenant_id: values[0],
         actor_id: values[1],
         action,
-        resource_type: "agent_enrollment_token",
+        resource_type: s.includes("'tenant_host'") ? "tenant_host" : "agent_enrollment_token",
         resource_id: values[2],
         payload: JSON.parse(values[3]),
-      };
-      store.audit.push(entry);
+      });
       return Promise.resolve({ rows: [], rowCount: 1 });
     }
     if (s.includes("SELECT plan FROM public.tenants")) {
@@ -113,8 +172,15 @@ function makeDb(store) {
       const n = store.hosts.filter((h) => h.tenant_id === values[0] && !h.revoked_at).length;
       return Promise.resolve({ rows: [{ n: String(n) }], rowCount: 1 });
     }
+    if (s.includes("FROM public.inspect_agent_enrollment_token")) {
+      const t = store.tokens.find((x) => x.token_hash === values[0]);
+      return Promise.resolve({
+        rows: t ? [{ token_id: t.id, tenant_id: t.tenant_id, revoked_at: t.revoked_at, expires_at: t.expires_at, reusable: t.reusable }] : [],
+        rowCount: t ? 1 : 0,
+      });
+    }
     if (s.includes("SELECT token_id, tenant_id, reusable FROM public.resolve_agent_enrollment_token")) {
-      const row = store.tokens.find((t) => t.token_hash === values[0] && !t.revoked_at && t.reusable && (!t.expires_at || new Date(t.expires_at) > new Date()));
+      const row = store.tokens.find((t) => t.token_hash === values[0] && keyActive(t) && t.reusable);
       return Promise.resolve({ rows: row ? [{ token_id: row.id, tenant_id: row.tenant_id, reusable: row.reusable }] : [], rowCount: row ? 1 : 0 });
     }
     if (s.includes("SELECT id, tenant_id, token_hash FROM public.tenant_auth_tokens")) {
@@ -140,18 +206,12 @@ function makeDb(store) {
     }
     if (s.includes("INSERT INTO public.tenant_hosts")) {
       const row = {
-        id: crypto.randomUUID(),
-        tenant_id: values[0],
-        host_uid: values[1],
-        hostname: values[2],
-        os_name: values[3],
-        os_version: values[4],
-        agent_version: values[5],
-        host_secret_hash: values[6],
-        probe_json: JSON.parse(values[7]),
-        last_probe_at: new Date().toISOString(),
-        last_heartbeat_at: new Date().toISOString(),
-        revoked_at: null,
+        id: crypto.randomUUID(), tenant_id: values[0], host_uid: values[1], hostname: values[2],
+        os_name: values[3], os_version: values[4], agent_version: values[5],
+        host_secret_hash: values[6], probe_json: JSON.parse(values[7]),
+        enrollment_key_id: values[8] || null, revocation_reason: null,
+        last_probe_at: new Date().toISOString(), last_heartbeat_at: new Date().toISOString(),
+        enrolled_at: new Date().toISOString(), revoked_at: null,
       };
       store.hosts.push(row);
       return Promise.resolve({ rows: [{ id: row.id }], rowCount: 1 });
@@ -162,17 +222,19 @@ function makeDb(store) {
         Object.assign(row, {
           hostname: values[2], os_name: values[3], os_version: values[4],
           agent_version: values[5], host_secret_hash: values[6],
-          probe_json: JSON.parse(values[7]), last_probe_at: new Date().toISOString(),
-          last_heartbeat_at: new Date().toISOString(), revoked_at: null,
+          probe_json: JSON.parse(values[7]), enrollment_key_id: values[8] || null,
+          revocation_reason: null, last_probe_at: new Date().toISOString(),
+          last_heartbeat_at: new Date().toISOString(), enrolled_at: new Date().toISOString(),
+          revoked_at: null,
         });
       }
       return Promise.resolve({ rows: row ? [{ id: row.id }] : [], rowCount: row ? 1 : 0 });
     }
-    if (s.includes("SELECT id, host_uid, hostname") ) {
+    if (s.includes("FROM public.tenant_hosts") && s.includes("ORDER BY created_at DESC")) {
       return Promise.resolve({ rows: store.hosts.map((h) => ({ ...h, host_secret_hash: undefined })), rowCount: store.hosts.length });
     }
     if (s.includes("SELECT host_id, tenant_id, host_uid FROM public.resolve_tenant_host_by_secret")) {
-      const row = store.hosts.find((h) => h.host_secret_hash === values[0] && !h.revoked_at);
+      const row = store.hosts.find((h) => h.host_secret_hash === values[0] && !h.revoked_at && (!tokenForHost(h) || keyActive(tokenForHost(h))));
       return Promise.resolve({ rows: row ? [{ host_id: row.id, tenant_id: row.tenant_id, host_uid: row.host_uid }] : [], rowCount: row ? 1 : 0 });
     }
     if (s.includes("UPDATE public.tenant_hosts") && s.includes("last_probe_at = now()")) {
@@ -188,10 +250,6 @@ function makeDb(store) {
       const row = store.hosts.find((h) => h.id === values[0] && h.tenant_id === values[3] && !h.revoked_at);
       if (row) row.last_heartbeat_at = new Date().toISOString();
       return Promise.resolve({ rows: row ? [{ id: row.id }] : [], rowCount: row ? 1 : 0 });
-    }
-    if (s.includes("FROM public.agent_enrollment_tokens") && s.includes("WHERE tenant_id = $1::uuid AND revoked_at IS NULL")) {
-      const rows = store.tokens.filter((t) => t.tenant_id === values[0] && !t.revoked_at && (!t.expires_at || new Date(t.expires_at) > new Date()));
-      return Promise.resolve({ rows, rowCount: rows.length });
     }
     throw new Error(`unexpected sql: ${s.slice(0, 180)}`);
   }
@@ -242,7 +300,7 @@ test("create/list multi-key enrollment tokens stores only hash and prefix", asyn
     });
     assert.equal(created.status, 201);
     assert.match(created.body.token, /^sifi_tok_[A-Za-z0-9_-]{43}$/);
-    assert.match(created.body.enroll_command, /^sudo sifi-aws-agent enroll --server <NODE_BFF_ORIGIN> --token sifi_tok_/);
+    assert.match(created.body.enroll_command, /^sudo sifi-agent enroll --server (https?:\/\/[^\s]+|<NODE_BFF_ORIGIN>) --token sifi_tok_/);
     assert.equal(created.body.enrollment_token.name, "Production web-01");
     assert.equal(created.body.enrollment_token.status, "active");
     assert.equal(store.tokens.length, 1);
@@ -304,7 +362,7 @@ test("creator-scoped list/rename/revoke returns 403 on cross-user revoke", async
   }
 });
 
-test("enrollment token exchange issues per-host lease; revocation does not disconnect host", async () => {
+test("enrollment token exchange binds key lineage; revocation immediately disconnects hosts", async () => {
   const store = createStore();
   const srv = await startServer(store, OWNER);
   try {
@@ -324,29 +382,159 @@ test("enrollment token exchange issues per-host lease; revocation does not disco
     assert.match(enrolled.body.host_secret, /^sifi_host_[A-Za-z0-9_-]{43}$/);
     assert.equal(enrolled.body.credential_path_hint, "/etc/sifi-agent/agent.env");
     assert.equal(enrolled.body.probe_path_hint, "/var/lib/sifi-agent/probe.json");
+    assert.equal(enrolled.body.enrollment_key_id, tokenId);
+    assert.equal(store.hosts[0].enrollment_key_id, tokenId);
     assert.equal(store.tokens[0].enrollment_count, 1);
     assert.ok(store.tokens[0].last_used_at);
 
+    const listed = await req(srv.base, "/api/agent/enrollment-tokens");
+    assert.equal(listed.body.tokens[0].connected_hosts, 1);
+
+    const hbBefore = await req(srv.base, "/api/agent/heartbeat", {
+      method: "POST",
+      bearer: enrolled.body.host_secret,
+      body: { agent_version: "0.1.0", hostname: "web-01" },
+    });
+    assert.equal(hbBefore.status, 200);
+    const probeBefore = await req(srv.base, "/api/agent/probe", {
+      method: "POST",
+      bearer: enrolled.body.host_secret,
+      body: { probe_json: { os: { id: "ubuntu", version_id: "24.04" }, docker: { socket_present: false } } },
+    });
+    assert.equal(probeBefore.status, 200);
+    assert.equal(store.hosts[0].probe_json.docker.socket_present, false);
+
     const revoked = await req(srv.base, `/api/agent/enrollment-tokens/${tokenId}/revoke`, { method: "POST" });
     assert.equal(revoked.status, 200);
+    assert.equal(revoked.body.enrollment_token.status, "revoked");
+    assert.equal(revoked.body.disconnected_hosts, 1);
+    assert.deepEqual(revoked.body.disconnected_host_ids, [enrolled.body.host_id]);
+    assert.equal(store.hosts[0].revoked_at !== null, true);
+    assert.equal(store.hosts[0].revocation_reason, "enrollment_key_revoked");
+    assert.deepEqual(store.audit.map((a) => a.action), [
+      "agent_enrollment_token_created",
+      "agent_enrollment_token_revoked",
+      "agent_host_disconnected",
+    ]);
+
     const reEnroll = await req(srv.base, "/api/agent/enroll", { method: "POST", body: enrollBody });
     assert.equal(reEnroll.status, 401);
+    assert.equal(reEnroll.body.error, "enrollment_key_revoked");
 
     const hb = await req(srv.base, "/api/agent/heartbeat", {
       method: "POST",
       bearer: enrolled.body.host_secret,
       body: { agent_version: "0.1.0", hostname: "web-01" },
     });
-    assert.equal(hb.status, 200);
+    assert.equal(hb.status, 401);
+    assert.equal(hb.body.error, "host_revoked");
+    assert.equal(hb.body.reason, "enrollment_key_revoked");
+
     const probe = await req(srv.base, "/api/agent/probe", {
       method: "POST",
       bearer: enrolled.body.host_secret,
-      body: { probe_json: { os: { id: "ubuntu", version_id: "24.04" }, docker: { socket_present: false } } },
+      body: { probe_json: { os: { id: "ubuntu", version_id: "24.04" } } },
     });
-    assert.equal(probe.status, 200);
+    assert.equal(probe.status, 401);
+    assert.equal(probe.body.reason, "enrollment_key_revoked");
     assert.equal(store.hosts[0].probe_json.docker.socket_present, false);
   } finally {
     await srv.close();
+  }
+});
+
+test("revoking one key closes active host streams without affecting other keys or hosts", async () => {
+  const store = createStore();
+  const srv = await startServer(store, OWNER);
+  try {
+    const keyA = await req(srv.base, "/api/agent/enrollment-tokens", { method: "POST", body: { name: "Key A" } });
+    const keyB = await req(srv.base, "/api/agent/enrollment-tokens", { method: "POST", body: { name: "Key B" } });
+    const hostA = await req(srv.base, "/api/agent/enroll", {
+      method: "POST",
+      body: { enrollment_token: keyA.body.token, host_uid: "host-a", hostname: "a-01" },
+    });
+    const hostB = await req(srv.base, "/api/agent/enroll", {
+      method: "POST",
+      body: { enrollment_token: keyB.body.token, host_uid: "host-b", hostname: "b-01" },
+    });
+    assert.equal(hostA.status, 201);
+    assert.equal(hostB.status, 201);
+
+    const controller = new AbortController();
+    const stream = await fetch(`${srv.base}/api/agent/stream`, {
+      headers: { Authorization: `Bearer ${hostA.body.host_secret}` },
+      signal: controller.signal,
+    });
+    assert.equal(stream.status, 200);
+    assert.match(stream.headers.get("content-type") || "", /text\/event-stream/);
+    const reader = stream.body.getReader();
+    const decoder = new TextDecoder();
+    const first = await reader.read();
+    assert.match(decoder.decode(first.value), /event: connected/);
+
+    const revoked = await req(srv.base, `/api/agent/enrollment-tokens/${keyA.body.enrollment_token.id}/revoke`, { method: "POST" });
+    assert.equal(revoked.status, 200);
+    assert.equal(revoked.body.disconnected_hosts, 1);
+    assert.equal(revoked.body.closed_streams, 1);
+
+    let streamText = "";
+    for (let i = 0; i < 3 && !streamText.includes("event: revoked"); i += 1) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      streamText += decoder.decode(chunk.value);
+    }
+    assert.match(streamText, /event: revoked/);
+    assert.match(streamText, /enrollment_key_revoked/);
+    controller.abort();
+
+    const leaseA = await req(srv.base, "/api/agent/lease", { bearer: hostA.body.host_secret });
+    assert.equal(leaseA.status, 401);
+    assert.equal(leaseA.body.reason, "enrollment_key_revoked");
+    const leaseB = await req(srv.base, "/api/agent/lease", { bearer: hostB.body.host_secret });
+    assert.equal(leaseB.status, 200);
+    assert.equal(leaseB.body.host_id, hostB.body.host_id);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("expired enrollment key immediately disconnects hosts on next lease check", async () => {
+  const prevSweep = process.env.SIFI_EXPIRY_SWEEP_INTERVAL_MS;
+  process.env.SIFI_EXPIRY_SWEEP_INTERVAL_MS = "0";
+  const store = createStore();
+  const srv = await startServer(store, OWNER);
+  try {
+    const created = await req(srv.base, "/api/agent/enrollment-tokens", {
+      method: "POST",
+      body: { name: "Short key", expires_in_days: 1 },
+    });
+    const enrolled = await req(srv.base, "/api/agent/enroll", {
+      method: "POST",
+      body: { enrollment_token: created.body.token, host_uid: "expiry-host", hostname: "exp-01" },
+    });
+    assert.equal(enrolled.status, 201);
+    store.tokens[0].expires_at = new Date(Date.now() - 1000).toISOString();
+
+    const hb = await req(srv.base, "/api/agent/heartbeat", {
+      method: "POST",
+      bearer: enrolled.body.host_secret,
+      body: { agent_version: "0.1.0", hostname: "exp-01" },
+    });
+    assert.equal(hb.status, 401);
+    assert.equal(hb.body.error, "host_expired");
+    assert.equal(hb.body.reason, "enrollment_key_expired");
+    assert.equal(store.hosts[0].revocation_reason, "enrollment_key_expired");
+
+    const reEnroll = await req(srv.base, "/api/agent/enroll", {
+      method: "POST",
+      body: { enrollment_token: created.body.token, host_uid: "expiry-host-2", hostname: "exp-02" },
+    });
+    assert.equal(reEnroll.status, 401);
+    assert.equal(reEnroll.body.error, "enrollment_key_expired");
+  } finally {
+    await srv.close();
+    if (prevSweep === undefined) delete process.env.SIFI_EXPIRY_SWEEP_INTERVAL_MS;
+    else process.env.SIFI_EXPIRY_SWEEP_INTERVAL_MS = prevSweep;
   }
 });
 

@@ -15,6 +15,7 @@ export interface EnrollmentTokenRow {
   expires_at: string | null;
   revoked_at: string | null;
   enrollment_count: number | null | undefined;
+  connected_hosts?: number | null;
   used_at?: string | null;
   reusable?: boolean;
 }
@@ -78,6 +79,7 @@ export function serializeEnrollmentToken(row: EnrollmentTokenRow, now: Date = ne
     expires_at: row.expires_at,
     revoked_at: row.revoked_at,
     enrollment_count: typeof row.enrollment_count === "number" ? row.enrollment_count : 0,
+    connected_hosts: typeof row.connected_hosts === "number" ? row.connected_hosts : 0,
     status: tokenStatus(row, now),
     legacy: Boolean(row.used_at !== undefined && !row.reusable),
   };

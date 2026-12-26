@@ -16,15 +16,17 @@ HOST_FIELDS = (
 
 ENROLL_HINT = (
     "No host is enrolled to this workspace yet. "
-    "Enroll a server with `sudo sifi-aws-agent enroll --server <NODE_BFF_ORIGIN> --token <ENROLLMENT_TOKEN>` "
+    "Enroll a server with `sudo sifi-agent enroll --server <NODE_BFF_ORIGIN> --token <ENROLLMENT_TOKEN>` "
     "and its host inventory will appear here."
 )
+
+_REDACT_TOKEN_RE = re.compile(r"\b(sifi_tok|sifi_host|sifi_enroll)_[A-Za-z0-9_-]+\b")
 
 
 def _as_text(value: Any, limit: int = 200) -> str:
     if value is None:
         return ""
-    return str(value).strip()[:limit]
+    return _REDACT_TOKEN_RE.sub("<redacted>", str(value).strip())[:limit]
 
 
 def _as_list(value: Any, limit: int = 30) -> list[str]:
@@ -80,6 +82,27 @@ def summarize_host(host: dict[str, Any]) -> dict[str, Any]:
     os_info = _probe_section(probe, "os")
     systemd = _probe_section(probe, "systemd")
     docker = _probe_section(probe, "docker")
+    security = _probe_section(probe, "security")
+    healing = security.get("self_healing")
+    healing = healing if isinstance(healing, dict) else {}
+    findings_raw = security.get("findings")
+    findings = (
+        [
+            {
+                "id": _as_text(f.get("id"), 80),
+                "category": _as_text(f.get("category"), 40),
+                "severity": _as_text(f.get("severity"), 20) or "info",
+                "title": _as_text(f.get("title"), 180),
+                "evidence": _as_list(f.get("evidence"), 4),
+                "remediation": _as_text(f.get("remediation"), 240),
+                "remediation_status": _as_text(f.get("remediation_status"), 40) or "manual",
+            }
+            for f in findings_raw[:10]
+            if isinstance(f, dict)
+        ]
+        if isinstance(findings_raw, list)
+        else []
+    )
     allowlisted = systemd.get("allowlisted_units")
     unit_states = (
         [
@@ -110,6 +133,19 @@ def summarize_host(host: dict[str, Any]) -> dict[str, Any]:
             "socket_accessible": _as_bool(docker.get("docker_socket_accessible")),
             "containers": _as_list(docker.get("containers")),
         },
+        "security": {
+            "posture": _as_text(security.get("posture"), 20) or "unknown",
+            "firewall": _as_text(security.get("firewall"), 20) or "unknown",
+            "listeners": _as_list(security.get("listeners"), 20),
+            "package_versions": _as_list(security.get("package_versions"), 10),
+            "findings": findings,
+            "self_healing": {
+                "enabled": healing.get("enabled") is True,
+                "mode": _as_text(healing.get("mode"), 40) or "observe_only",
+                "breach_gate": _as_text(healing.get("breach_gate"), 60),
+                "actions": _as_list(healing.get("actions"), 6),
+            },
+        },
         "agent_version": _as_text(host.get("agent_version"), 40),
         "last_probe_at": _fmt_time(host.get("last_probe_at")),
         "last_heartbeat_at": _fmt_time(host.get("last_heartbeat_at")),
@@ -132,7 +168,8 @@ def host_inventory_context(hosts: list[dict[str, Any]], limit: int = 1800) -> st
 _HOST_CONTEXT_RE = re.compile(
     r"\b(server|host|hosts|machine|node|vm|instance|operating system|distro|distribution|kernel|"
     r"docker|containers?|systemd|systemctl|package manager|probe|heartbeat|inventory|enrolled|agent|"
-    r"running services?|running units?)\b",
+    r"running services?|running units?|security|hardening|vulnerabilit\w*|firewall|exposure|"
+    r"suid|ssh|listening ports?|open ports?|audit|posture|breach|quarantine)\b",
     re.I,
 )
 _OS_RE = re.compile(r"\b(os|operating system|distro|distribution|linux|kernel|uname)\b", re.I)
@@ -141,6 +178,7 @@ _CONTAINER_RE = re.compile(r"\b(container|containers|docker|docker socket)\b", r
 _PKG_RE = re.compile(r"\b(package manager|apt|dnf|yum|apk|pacman)\b", re.I)
 _PROBE_RE = re.compile(r"\b(last probe|probe time|last seen|heartbeat|when .{0,20}probed)\b", re.I)
 _HOST_RE = re.compile(r"\b(host|server|inventory|enrolled|machine)\b", re.I)
+_SECURITY_RE = re.compile(r"\b(security|hardening|vulnerabilit\w*|firewall|exposure|suid|ssh|port|listening|audit|posture|breach|quarantine|self.heal\w*)\b", re.I)
 
 
 def is_host_question(text: str) -> bool:
@@ -190,6 +228,32 @@ def answer_host_question(text: str, hosts: list[dict[str, Any]]) -> str | None:
         running = ", ".join(primary["running_units"]) if primary["running_units"] else "none reported"
         failed = ", ".join(primary["failed_units"]) if primary["failed_units"] else "none"
         return f"Allowlisted running services on `{name}`: {running}. Failed: {failed}. Last probe: {primary['last_probe_at']}."
+
+    if _SECURITY_RE.search(q):
+        sec = primary["security"]
+        healing = sec["self_healing"]
+        parts = [
+            f"Security posture on `{name}`: {sec['posture']} (firewall: {sec['firewall']}; "
+            f"self-healing: {healing['mode']}, enabled={healing['enabled']}, gate={healing['breach_gate'] or 'quarantine_on_high'})."
+        ]
+        high = [f for f in sec["findings"] if f["severity"] in ("critical", "high")]
+        others = [f for f in sec["findings"] if f["severity"] not in ("critical", "high")]
+        if high:
+            parts.append("High/critical findings: " + "; ".join(
+                f"[{f['severity']}/{f['remediation_status']}] {f['title']} — {f['remediation']}"
+                for f in high[:5]
+            ) + ".")
+        elif sec["findings"]:
+            parts.append("Findings: " + "; ".join(
+                f"[{f['severity']}/{f['remediation_status']}] {f['title']}"
+                for f in others[:5]
+            ) + ".")
+        else:
+            parts.append("No security findings reported in the latest bounded audit.")
+        if healing["actions"]:
+            parts.append("Self-healing actions: " + ", ".join(healing["actions"][:5]) + ".")
+        parts.append(f"Last probe: {primary['last_probe_at']}.")
+        return " ".join(parts)
 
     lines = [f"Enrolled hosts ({len(items)}):"]
     for item in items[:5]:

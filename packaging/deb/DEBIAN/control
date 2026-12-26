@@ -6,4 +6,4 @@ Architecture: amd64
 Depends: ca-certificates
 Maintainer: Sifi Systems <ops@sifi.example>
 Description: Sifi Enterprise agent and self-host scaffold
- Installs sifi-aws-agent, systemd unit, and /etc/sifi-agent enrollment scaffold.
+ Installs sifi-agent (with sifi-aws-agent compatibility symlink), systemd unit, and /etc/sifi-agent enrollment scaffold.

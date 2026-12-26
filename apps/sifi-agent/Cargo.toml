@@ -3,10 +3,10 @@ name = "sifi-agent"
 version = "0.1.0"
 edition = "2021"
 license = "Proprietary"
-description = "Sifi host agent (probe/enroll/heartbeat)"
+description = "Sifi multi-host agent (probe/enroll/heartbeat/security audit)"
 
 [[bin]]
-name = "sifi-aws-agent"
+name = "sifi-agent"
 path = "src/main.rs"
 
 [dependencies]

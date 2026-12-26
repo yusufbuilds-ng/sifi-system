@@ -615,7 +615,7 @@ export function App() {
       }
       setRevealedEnrollmentToken({
         token: data.token,
-        enroll_command: `sudo sifi-aws-agent enroll --server ${enrollOrigin} --token ${data.token}`,
+        enroll_command: `sudo sifi-agent enroll --server ${enrollOrigin} --token ${data.token}`,
       });
       setNewTokenName("");
       setNewTokenExpiresDays("");
@@ -1107,7 +1107,7 @@ export function App() {
             <section className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
               <div className="border-b border-[#e2e8f0] px-5 py-4">
                 <h3 className="font-display text-sm font-semibold text-slate-900">Tenant Enrollment Tokens</h3>
-                <p className="mt-1 text-xs text-slate-500">Create named keys to enroll servers with <code className="font-mono-ui">sifi-aws-agent</code>. Only the hash and prefix are stored; plaintext is shown once. Revoking or expiring a key does not disconnect already-enrolled servers.</p>
+                <p className="mt-1 text-xs text-slate-500">Create named keys to enroll servers with <code className="font-mono-ui">sifi-agent</code>. Only the hash and prefix are stored; plaintext is shown once. Revoking or expiring a key immediately invalidates it and disconnects all hosts enrolled under it.</p>
                 <p className="mt-1 text-xs text-slate-500">API origin for enroll commands: <code className="font-mono-ui">{enrollOrigin}</code>{enrollOrigin === "<NODE_BFF_ORIGIN>" ? " (set VITE_NODE_BFF_ORIGIN to your node-bff ingress origin)" : ""}</p>
               </div>
               <div className="space-y-4 px-5 py-4">

@@ -39,13 +39,12 @@ fi
 
 SERVER_URL=""
 ENROLL_TOKEN=""
-if [ "${DEBIAN_FRONTEND:-}" != "noninteractive" ] && [ -f /usr/share/debconf/confmodule ]; then
-  . /usr/share/debconf/confmodule
-  db_get sifi-agent/server-url || true
+if [ "$(id -u)" = "0" ] && [ -f /usr/share/debconf/confmodule ] && . /usr/share/debconf/confmodule 2>/dev/null; then
+  db_get sifi-agent/server-url 2>/dev/null || true
   SERVER_URL="$RET"
-  db_get sifi-agent/enrollment-token || true
+  db_get sifi-agent/enrollment-token 2>/dev/null || true
   ENROLL_TOKEN="$RET"
-  db_stop || true
+  db_stop 2>/dev/null || true
 fi
 if [ -z "$SERVER_URL" ]; then
   SERVER_URL="${SIFI_SERVER_URL:-}"
@@ -59,8 +58,16 @@ if grep -q '^SIFI_AGENT_HOST_SECRET=' "$ETC_AGENT/agent.env" 2>/dev/null; then
   ENROLL_TOKEN=""
 fi
 
-if command -v sifi-aws-agent >/dev/null 2>&1; then
-  sifi-aws-agent probe --pretty --write "$VAR_AGENT/probe.json" >/dev/null 2>&1 || true
+AGENT_BIN=""
+for candidate in sifi-agent sifi-aws-agent /usr/local/bin/sifi-agent /usr/local/bin/sifi-aws-agent /usr/bin/sifi-agent /usr/bin/sifi-aws-agent; do
+  if [ -x "$candidate" ] || command -v "$candidate" >/dev/null 2>&1; then
+    AGENT_BIN="$candidate"
+    break
+  fi
+done
+
+if [ -n "$AGENT_BIN" ]; then
+  "$AGENT_BIN" probe --pretty --write "$VAR_AGENT/probe.json" >/dev/null 2>&1 || true
   if [ -s "$VAR_AGENT/probe.json" ]; then
     chown root:sifi-agent "$VAR_AGENT/probe.json" || true
     chmod 0640 "$VAR_AGENT/probe.json" || true
@@ -70,17 +77,17 @@ if command -v sifi-aws-agent >/dev/null 2>&1; then
   fi
 
   if [ -n "$SERVER_URL" ] && [ -n "$ENROLL_TOKEN" ]; then
-    if SIFI_ENROLLMENT_TOKEN="$ENROLL_TOKEN" sifi-aws-agent enroll --server "$SERVER_URL" --probe-out "$VAR_AGENT/probe.json" >/dev/null 2>&1; then
-      echo "sifi-aws-agent: enrolled with ${SERVER_URL}"
+    if SIFI_ENROLLMENT_TOKEN="$ENROLL_TOKEN" "$AGENT_BIN" enroll --server "$SERVER_URL" --probe-out "$VAR_AGENT/probe.json" >/dev/null 2>&1; then
+      echo "sifi-agent: enrolled with ${SERVER_URL}"
     else
-      echo "sifi-aws-agent: enrollment failed; run the enroll command below" >&2
+      echo "sifi-agent: enrollment failed; run the enroll command below" >&2
     fi
   fi
 fi
 
 if ! grep -q '^SIFI_AGENT_HOST_SECRET=' "$ETC_AGENT/agent.env" 2>/dev/null; then
-  echo "sifi-aws-agent: to enroll this host, run:"
-  echo "  sudo sifi-aws-agent enroll --server ${SERVER_URL:-<NODE_BFF_ORIGIN>} --token <ENROLLMENT_TOKEN>"
+  echo "sifi-agent: to enroll this host, run:"
+  echo "  sudo sifi-agent enroll --server ${SERVER_URL:-<NODE_BFF_ORIGIN>} --token <ENROLLMENT_TOKEN>"
 fi
 
 if command -v systemctl >/dev/null 2>&1; then

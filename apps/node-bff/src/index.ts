@@ -21,7 +21,7 @@ import { discordRouter } from "./discordRoutes.js";
 import { connectorCommandQueue, connectorResultQueue, startConnectorWorker } from "./connectorQueue.js";
 import { resolveTelegramTenantId } from "./tenantResolver.js";
 import { workspaceRouter } from "./workspaceRoutes.js";
-import { getAgentRouter } from "./agentRoutes.js";
+import { getAgentRouter, startExpirySweeper } from "./agentRoutes.js";
 import { authRouter } from "./authRoutes.js";
 import { enterpriseAuthRouter } from "./enterpriseAuth.js";
 import { identityRouter } from "./identityAuth.js";
@@ -212,6 +212,8 @@ app.post("/webhooks/telegram", async (req, res) => {
   return res.status(200).json({ queued: true, job_id: payload.job_id });
 });
 
+const stopExpirySweeper = startExpirySweeper();
+
 const portRaw = (process.env.PORT || process.env.NODE_PORT || "").trim();
 if (!portRaw) {
   throw new Error("Missing required env: PORT (or NODE_PORT)");
@@ -280,6 +282,7 @@ async function shutdown(signal: string) {
   });
   const force = setTimeout(() => process.exit(1), 15_000);
   force.unref();
+  stopExpirySweeper();
   await Promise.allSettled([
     outboundWorker.close(),
     inboundWorker?.close() ?? Promise.resolve(),

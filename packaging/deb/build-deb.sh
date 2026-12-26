@@ -19,12 +19,12 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/local/bin" "$STAGE/lib/systemd/system" "$STAGE/opt/sifi" "$STAGE/etc/sifi-agent"
 
 if [ -n "${SIFI_AGENT_BIN:-}" ]; then
-  install -m 0755 "$SIFI_AGENT_BIN" "$STAGE/usr/local/bin/sifi-aws-agent"
+  install -m 0755 "$SIFI_AGENT_BIN" "$STAGE/usr/local/bin/sifi-agent"
 else
   cargo build --release --manifest-path "$ROOT/apps/sifi-agent/Cargo.toml"
-  install -m 0755 "$ROOT/apps/sifi-agent/target/release/sifi-aws-agent" "$STAGE/usr/local/bin/sifi-aws-agent"
+  install -m 0755 "$ROOT/apps/sifi-agent/target/release/sifi-agent" "$STAGE/usr/local/bin/sifi-agent"
 fi
-ln -sf sifi-aws-agent "$STAGE/usr/local/bin/sifi-agent"
+ln -sf sifi-agent "$STAGE/usr/local/bin/sifi-aws-agent"
 
 install -m 0644 "$DEB_DIR/lib/systemd/system/sifi.service" "$STAGE/lib/systemd/system/sifi.service"
 install -m 0644 "$DEB_DIR/opt/sifi/docker-compose.selfhost.yml" "$STAGE/opt/sifi/docker-compose.selfhost.yml"
