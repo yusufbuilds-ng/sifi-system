@@ -205,9 +205,15 @@ test("POST /api/chat streams Groq gpt-oss-120b deltas with read-only sanitized h
     assert.equal(res.status, 200);
     assert.match(res.headers.get("content-type") || "", /text\/event-stream/);
     const body = await res.text();
-    assert.match(body, /event: delta\ndata: \{"delta":"Hello "\}/);
-    assert.match(body, /event: delta\ndata: \{"delta":"from Sifi"\}/);
+    assert.match(body, /event: delta\ndata: /);
+    assert.equal(readSseDeltas(body), "Hello from Sifi");
     assert.match(body, /event: done\ndata: \{"ok":true\}/);
+    const deltaFrames = body.split("\n\n").filter((frame) => frame.startsWith("event: delta"));
+    assert.ok(deltaFrames.length >= 1 && deltaFrames.length <= 2);
+    for (const frame of deltaFrames) {
+      const data = frame.split("\n").find((line) => line.startsWith("data:"));
+      assert.ok(JSON.parse(data.slice(5)).delta.length > 0);
+    }
     assert.equal(captured.url, "https://api.groq.com/openai/v1/chat/completions");
     assert.equal(captured.body.model, "openai/gpt-oss-120b");
     assert.equal(captured.body.stream, true);
@@ -354,6 +360,42 @@ test("identity question states read-only boundary AND enrolled host summary with
     assert.match(system, /read-only advisory boundary AND the currently enrolled tenant host summary/);
     assert.match(system, /never answer with a detached generic blurb/);
     assert.ok(!system.includes("supersecretvalue123"));
+  } finally {
+    await srv.close();
+  }
+});
+
+test("mid-stream upstream failure emits partial batched delta, generic error, and closes promptly", async () => {
+  delete process.env.GROQ_MODEL;
+  process.env.GROQ_API_KEY = "test-groq-key";
+  global.fetch = async () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          const encoder = new TextEncoder();
+          controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Partial "}}]}\n\n'));
+          controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"answer"}}]}\n\n'));
+          setTimeout(() => controller.error(new Error("SIFI_AGENT_HOST_SECRET=leaked upstream reset")), 10);
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream" } }
+    );
+  const db = makeDb([enrolledHost()]);
+  const srv = await startRouter(db);
+  try {
+    const res = await nativeFetch(`${srv.base}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "status?" }),
+      signal: AbortSignal.timeout(3000),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    assert.match(body, /event: delta\ndata: \{"delta":"Partial answer"\}/);
+    assert.match(body, /event: error\ndata: \{"error":"dropped_stream"/);
+    assert.ok(!body.includes("leaked upstream reset"));
+    assert.ok(!body.includes("supersecretvalue123"));
+    assert.equal(db.inserts.length, 0);
   } finally {
     await srv.close();
   }

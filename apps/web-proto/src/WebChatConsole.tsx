@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 export type WebChatConsoleProps = {
   token: string;
@@ -35,8 +35,25 @@ type SendError = {
 const BASE_POLL_MS = 1500;
 const MAX_POLL_MS = 15000;
 const BACKOFF_FACTOR = 1.6;
+const FLUSH_INTERVAL_MS = 70;
 const DEGRADED_RE = /temporarily unavailable \(([a-z_]+)\)/i;
 const DROPPED_STREAM_MESSAGE = "Response stream dropped. Please retry.";
+
+function messagesSignature(messages: unknown): string {
+  if (!Array.isArray(messages)) return "";
+  let hash = 2166136261;
+  for (const raw of messages) {
+    const item = raw as ChatMessage;
+    const text = `${item.role}|${item.created_at || ""}|${item.job_id || ""}|${item.status || ""}|${item.content}`;
+    for (let i = 0; i < text.length; i += 1) {
+      hash ^= text.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    hash ^= 0x1f;
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${messages.length}:${hash >>> 0}`;
+}
 
 function formatTimestamp(value?: string): string {
   if (!value) return "";
@@ -103,7 +120,7 @@ function renderInline(text: string, depth = 0): ReactNode[] {
   return nodes;
 }
 
-function MarkdownContent({ content, degraded = false }: { content: string; degraded?: boolean }) {
+const MarkdownContent = memo(function MarkdownContent({ content, degraded = false }: { content: string; degraded?: boolean }) {
   const lines = balanceInlineMarkers(content.replace(/\r\n/g, "\n")).split("\n");
   const blocks: ReactNode[] = [];
   let i = 0;
@@ -211,7 +228,7 @@ function MarkdownContent({ content, degraded = false }: { content: string; degra
     );
   }
   return <div className="space-y-2 text-sm leading-relaxed">{blocks}</div>;
-}
+});
 
 export function WebChatConsole({
   token,
@@ -231,17 +248,42 @@ export function WebChatConsole({
   const delayRef = useRef(BASE_POLL_MS);
   const invalidRef = useRef(onInvalidIdentity);
   const reportRef = useRef(reportClientError);
+  const mountedRef = useRef(true);
+  const activeStreamRef = useRef<AbortController | null>(null);
+  const flushTimerRef = useRef<number | undefined>(undefined);
+  const pollInFlightRef = useRef(false);
+  const messagesSigRef = useRef("");
   tokenRef.current = token;
   invalidRef.current = onInvalidIdentity;
   reportRef.current = reportClientError;
 
+  useEffect(() => {
+    mountedRef.current = true;
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") activeStreamRef.current?.abort();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      mountedRef.current = false;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      activeStreamRef.current?.abort();
+      activeStreamRef.current = null;
+      if (flushTimerRef.current !== undefined) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = undefined;
+      }
+    };
+  }, []);
+
   const pollMessages = useCallback(async (): Promise<boolean> => {
     const activeToken = tokenRef.current;
-    if (!activeToken) return false;
+    if (!activeToken || pollInFlightRef.current) return false;
+    pollInFlightRef.current = true;
     try {
       const res = await fetch("/api/chat/messages", {
         headers: { Authorization: `Bearer ${activeToken}` },
       });
+      if (!mountedRef.current) return false;
       if (res.status === 401) {
         setInvalidIdentity(true);
         reportRef.current("pollMessages 401", "status=401");
@@ -254,16 +296,25 @@ export function WebChatConsole({
         return false;
       }
       const data = await res.json();
+      if (!mountedRef.current) return false;
       if (Array.isArray(data.messages)) {
-        setMessages(data.messages);
+        const signature = messagesSignature(data.messages);
+        if (signature !== messagesSigRef.current) {
+          messagesSigRef.current = signature;
+          setMessages(data.messages);
+        }
         setSyncError(null);
         setInvalidIdentity(false);
       }
       return true;
     } catch (err) {
-      reportRef.current("pollMessages", err);
-      setSyncError("Connection interrupted. Retrying automatically.");
+      if (mountedRef.current) {
+        reportRef.current("pollMessages", err);
+        setSyncError("Connection interrupted. Retrying automatically.");
+      }
       return false;
+    } finally {
+      pollInFlightRef.current = false;
     }
   }, []);
 
@@ -290,13 +341,30 @@ export function WebChatConsole({
   async function submit(overrideText?: string): Promise<void> {
     const bodyText = (overrideText ?? chatText).trim();
     if (!token || !bodyText || chatBusy) return;
+    const abortController = new AbortController();
+    activeStreamRef.current = abortController;
     setChatBusy(true);
     setSendError(null);
     setActiveTurn({ text: bodyText, reply: "", phase: "connecting" });
     let accumulated = "";
+    let pendingDelta = "";
     let streamFailed = false;
+    let streamErrorMessage = DROPPED_STREAM_MESSAGE;
     let deliveryFailed = false;
-    let turnCompleted = false;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    const flushPending = () => {
+      if (flushTimerRef.current !== undefined) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = undefined;
+      }
+      if (!pendingDelta || !mountedRef.current) {
+        pendingDelta = "";
+        return;
+      }
+      pendingDelta = "";
+      const reply = accumulated;
+      setActiveTurn({ text: bodyText, reply, phase: "streaming" });
+    };
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
@@ -306,7 +374,9 @@ export function WebChatConsole({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({ text: bodyText }),
+        signal: abortController.signal,
       });
+      if (!mountedRef.current) return;
       if (res.status === 401) {
         setActiveTurn(null);
         setInvalidIdentity(true);
@@ -327,10 +397,10 @@ export function WebChatConsole({
       delayRef.current = BASE_POLL_MS;
       setBackingOff(false);
 
-      const reader = res.body.getReader();
+      reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
-      const handleFrame = async (raw: string) => {
+      const handleFrame = (raw: string) => {
         const frame = parseSseFrame(raw);
         if (!frame) return;
         let payload: { delta?: unknown; error?: unknown; message?: unknown; ok?: unknown } = {};
@@ -339,21 +409,15 @@ export function WebChatConsole({
         } catch {
           return;
         }
-        if (frame.event === "delta" && typeof payload.delta === "string") {
+        if (frame.event === "delta" && typeof payload.delta === "string" && payload.delta) {
           accumulated += payload.delta;
-          setActiveTurn({ text: bodyText, reply: accumulated, phase: "streaming" });
-        } else if (frame.event === "done") {
-          turnCompleted = true;
-          await pollMessages();
-          setActiveTurn(null);
+          pendingDelta += payload.delta;
+          if (flushTimerRef.current === undefined) {
+            flushTimerRef.current = window.setTimeout(flushPending, FLUSH_INTERVAL_MS);
+          }
         } else if (frame.event === "error") {
           streamFailed = true;
-          setActiveTurn({
-            text: bodyText,
-            reply: accumulated,
-            phase: "error",
-            message: typeof payload.message === "string" ? payload.message : DROPPED_STREAM_MESSAGE,
-          });
+          if (typeof payload.message === "string" && payload.message) streamErrorMessage = payload.message;
         }
       };
 
@@ -366,27 +430,53 @@ export function WebChatConsole({
           const raw = buffer.slice(0, boundary);
           buffer = buffer.slice(boundary + 2);
           boundary = buffer.indexOf("\n\n");
-          await handleFrame(raw);
+          handleFrame(raw);
         }
       }
       const trailing = buffer.trim();
-      if (trailing) await handleFrame(trailing);
-      if (!streamFailed && !turnCompleted && !deliveryFailed) {
+      if (trailing) handleFrame(trailing);
+      flushPending();
+      if (streamFailed) {
+        if (mountedRef.current) {
+          setActiveTurn({ text: bodyText, reply: accumulated, phase: "error", message: streamErrorMessage });
+        }
+      } else {
         await pollMessages();
-        setActiveTurn(null);
+        if (mountedRef.current) setActiveTurn(null);
       }
     } catch (err) {
-      reportRef.current("sendChat", err);
-      if (!accumulated) {
-        deliveryFailed = true;
-        setSendError({ text: bodyText, message: "Network error while sending your message." });
-      } else {
-        streamFailed = true;
-        setActiveTurn({ text: bodyText, reply: accumulated, phase: "error", message: DROPPED_STREAM_MESSAGE });
+      if (flushTimerRef.current !== undefined) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = undefined;
+      }
+      if (abortController.signal.aborted) {
+        if (mountedRef.current) {
+          setActiveTurn(null);
+          setChatBusy(false);
+          void pollMessages();
+        }
+      } else if (mountedRef.current) {
+        reportRef.current("sendChat", err);
+        if (!accumulated) {
+          deliveryFailed = true;
+          setSendError({ text: bodyText, message: "Network error while sending your message." });
+        } else {
+          streamFailed = true;
+          setActiveTurn({ text: bodyText, reply: accumulated, phase: "error", message: DROPPED_STREAM_MESSAGE });
+        }
       }
     } finally {
-      if (deliveryFailed) setActiveTurn(null);
-      setChatBusy(false);
+      if (flushTimerRef.current !== undefined) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = undefined;
+      }
+      if (reader) {
+        try {
+          await reader.cancel();
+        } catch {}
+      }
+      if (activeStreamRef.current === abortController) activeStreamRef.current = null;
+      if (mountedRef.current && !deliveryFailed) setChatBusy(false);
     }
   }
 

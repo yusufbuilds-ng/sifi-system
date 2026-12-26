@@ -407,25 +407,49 @@ export function createChatRouter(deps: {
     const controller = new AbortController();
     res.on("close", () => controller.abort());
     let full = "";
+    let pendingDelta = "";
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    const flushDelta = () => {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = undefined;
+      }
+      if (!pendingDelta || res.destroyed || res.writableEnded) {
+        pendingDelta = "";
+        return;
+      }
+      const chunk = pendingDelta;
+      pendingDelta = "";
+      res.write(`event: delta\ndata: ${JSON.stringify({ delta: chunk })}\n\n`);
+    };
     try {
       for await (const delta of streamGroqDeltas(config, messages, controller.signal)) {
         full += delta;
-        res.write(`event: delta\ndata: ${JSON.stringify({ delta })}\n\n`);
+        pendingDelta += delta;
+        if (pendingDelta.length >= 256) flushDelta();
+        else if (!flushTimer) flushTimer = setTimeout(flushDelta, 60);
       }
+      flushDelta();
       if (!full.trim()) throw new Error("empty_groq_stream");
       await persistChatTurns(activeDb, tenantId, channelId, externalUserId, text, full);
-      if (!res.writableEnded) {
+      if (!res.writableEnded && !res.destroyed) {
         res.write(`event: done\ndata: ${JSON.stringify({ ok: true })}\n\n`);
       }
     } catch (err) {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = undefined;
+      }
+      flushDelta();
       console.warn("[chat] stream dropped", redactLogText(err));
-      if (!res.writableEnded) {
+      if (!res.writableEnded && !res.destroyed) {
         res.write(
           `event: error\ndata: ${JSON.stringify({ error: "dropped_stream", message: "Response stream dropped. Please retry." })}\n\n`
         );
       }
     } finally {
-      if (!res.writableEnded) res.end();
+      if (flushTimer) clearTimeout(flushTimer);
+      if (!res.writableEnded && !res.destroyed) res.end();
     }
   }));
 
