@@ -489,7 +489,7 @@ export function App() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       if (data.error === "channel_quota_exceeded") {
-        setNotice(`Channel cap reached (${data.active_count}/${data.max_channels}). Upgrade to Growth (3) or Scale (5).`);
+        setNotice("Channel limit reached for this workspace. See Billing for available plans.");
         setTab("billing");
       } else {
         setNotice("Could not start connect session.");
@@ -824,18 +824,13 @@ export function App() {
               <span className="font-medium text-slate-900">{viewTitle}</span>
             </div>
             <div className="flex items-center gap-2">
-              <span className="inline-flex items-center rounded-sm border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700">
-                <span className="font-mono-ui tabular-nums">{PLANS[plan].name}</span>
-                <span className="mx-1.5 text-slate-300">•</span>
-                <span className="capitalize">{billing?.status || "unknown"}</span>
-              </span>
-              <span className="inline-flex items-center rounded-sm border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700">
-                <span className="font-mono-ui tabular-nums">{activeCount} / {maxChannels}</span>
-                <span className="ml-1.5 text-slate-500">active</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5 rounded-sm border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700">
+              <span
+                role="status"
+                aria-label={healthOk ? "Workspace connected" : "Workspace connecting"}
+                className="inline-flex items-center gap-1.5 rounded-sm border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700"
+              >
                 <span className={`h-1.5 w-1.5 rounded-full ${healthOk ? "bg-emerald-500" : "bg-slate-300"}`} />
-                {healthOk ? "Session active" : "Session check"}
+                {healthOk ? "Connected" : "Connecting"}
               </span>
             </div>
           </header>
@@ -931,9 +926,9 @@ export function App() {
           <div className="space-y-6">
             <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
               {[
-                { label: "Plan", value: PLANS[plan].name, sub: (billing?.status || "Status unavailable"), icon: "plan" },
-                { label: "Active channels", value: `${activeCount} / ${maxChannels}`, sub: "Channels in use", icon: "channels" },
-                { label: "Connected scopes", value: connector ? String(connector.scopes.length) : "--", sub: connector ? `${connector.plan_code} plan` : "Policy unavailable", icon: "scopes" },
+                { label: "Connected channels", value: String(activeCount), sub: "Messaging channels linked", icon: "channels" },
+                { label: "Enrollment keys", value: String(enrollmentTokens.filter((t) => t.status === "active").length), sub: "Active server keys", icon: "keys" },
+                { label: "Connected scopes", value: connector ? String(connector.scopes.length) : "--", sub: connector ? "Connector policy" : "Policy unavailable", icon: "scopes" },
                 { label: "Workspace role", value: (identity?.identity?.role || "Unavailable"), sub: "Workspace access", icon: "role" },
               ].map((k) => (
                 <div key={k.label} className="rounded-sm border border-[#e2e8f0] bg-white p-4 shadow-xs">
@@ -944,7 +939,7 @@ export function App() {
                       <p className="mt-1 text-xs text-slate-500 capitalize">{k.sub}</p>
                     </div>
                     <div className="flex h-8 w-8 items-center justify-center rounded-sm border border-slate-200 bg-slate-50 text-slate-600">
-                      {k.icon === "plan" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>}
+                      {k.icon === "keys" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9m-3 3 2 2m-5-1 2 2"/></svg>}
                       {k.icon === "channels" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M4 6h16M4 12h16M4 18h10"/></svg>}
                       {k.icon === "scopes" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><circle cx="12" cy="12" r="3"/><path d="M3 12h3m12 0h3M12 3v3m0 12v3"/></svg>}
                       {k.icon === "role" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M20 21a8 8 0 0 0-16 0"/><circle cx="12" cy="7" r="4"/></svg>}
@@ -1219,6 +1214,7 @@ export function App() {
                   <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-slate-500">Subscription</p>
                   <p className="mt-2 font-display text-xl font-semibold text-slate-900">{PLANS[plan].name} <span className="text-slate-300">·</span> <span className="capitalize text-slate-700">{billing?.status || "unknown"}</span></p>
                   <p className="mt-1 text-xs text-slate-500">{billing?.customer_ready ? "Billing is set up for this workspace." : "No billing account yet."}</p>
+                  <p className="mt-1 text-xs text-slate-500">Channels in use: {activeCount} / {maxChannels}</p>
                 </div>
                 <button onClick={() => void openBillingPortal()} disabled={busy || !billing?.customer_ready} className="rounded-sm border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50">Manage billing</button>
               </div>
