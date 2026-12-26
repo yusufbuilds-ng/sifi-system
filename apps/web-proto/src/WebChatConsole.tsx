@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 export type WebChatConsoleProps = {
   token: string;
@@ -20,11 +20,11 @@ type ChatMessage = {
   } | null;
 };
 
-type PendingSend = {
-  job_id: string;
+type ActiveTurn = {
   text: string;
-  status: "queued" | "sent" | "error";
-  created_at: string;
+  reply: string;
+  phase: "connecting" | "streaming" | "error";
+  message?: string;
 };
 
 type SendError = {
@@ -35,9 +35,8 @@ type SendError = {
 const BASE_POLL_MS = 1500;
 const MAX_POLL_MS = 15000;
 const BACKOFF_FACTOR = 1.6;
-const QUEUE_TIMEOUT_MS = 25000;
-
 const DEGRADED_RE = /temporarily unavailable \(([a-z_]+)\)/i;
+const DROPPED_STREAM_MESSAGE = "Response stream dropped. Please retry.";
 
 function formatTimestamp(value?: string): string {
   if (!value) return "";
@@ -51,15 +50,26 @@ function isDegraded(message: ChatMessage): boolean {
   return message.role === "assistant" && DEGRADED_RE.test(message.content);
 }
 
+function parseSseFrame(frame: string): { event: string; data: string } | null {
+  let event = "message";
+  const data: string[] = [];
+  for (const line of frame.split("\n")) {
+    if (line.startsWith("event:")) event = line.slice(6).trim();
+    else if (line.startsWith("data:")) data.push(line.slice(5).trim());
+  }
+  if (!data.length) return null;
+  return { event, data: data.join("\n") };
+}
+
 export function WebChatConsole({
   token,
   onInvalidIdentity,
   reportClientError,
 }: WebChatConsoleProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [pending, setPending] = useState<PendingSend[]>([]);
   const [chatText, setChatText] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
+  const [activeTurn, setActiveTurn] = useState<ActiveTurn | null>(null);
   const [sendError, setSendError] = useState<SendError | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [invalidIdentity, setInvalidIdentity] = useState(false);
@@ -93,21 +103,9 @@ export function WebChatConsole({
       }
       const data = await res.json();
       if (Array.isArray(data.messages)) {
-        const received: ChatMessage[] = data.messages;
-        setMessages(received);
+        setMessages(data.messages);
         setSyncError(null);
         setInvalidIdentity(false);
-        setPending((prev) =>
-          prev
-            .filter((item) => !received.some((m) => m.role === "assistant" && m.job_id === item.job_id))
-            .map((item) => {
-              const userSaved = received.some((m) => m.role === "user" && m.job_id === item.job_id);
-              if (Date.now() - new Date(item.created_at).getTime() > QUEUE_TIMEOUT_MS) {
-                return { ...item, status: "error" };
-              }
-              return userSaved || item.status === "sent" ? { ...item, status: "sent" } : item;
-            })
-        );
       }
       return true;
     } catch (err) {
@@ -142,49 +140,105 @@ export function WebChatConsole({
     if (!token || !bodyText || chatBusy) return;
     setChatBusy(true);
     setSendError(null);
+    setActiveTurn({ text: bodyText, reply: "", phase: "connecting" });
+    let accumulated = "";
+    let streamFailed = false;
+    let deliveryFailed = false;
+    let turnCompleted = false;
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          Authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify({ text: bodyText }),
       });
-      const data = await res.json().catch(() => ({}));
       if (res.status === 401) {
+        setActiveTurn(null);
         setInvalidIdentity(true);
         reportRef.current("sendChat 401", "status=401");
         invalidRef.current();
         return;
       }
-      if (!res.ok || typeof data.job_id !== "string") {
+      if (!res.ok || !res.body) {
+        deliveryFailed = true;
         reportRef.current("sendChat http", `status=${res.status}`);
         setSendError({
           text: bodyText,
-          message: data.error === "web_chat_unavailable"
-            ? "Web chat is unavailable for this workspace."
-            : "We couldn't deliver your message right now.",
+          message: "We couldn't deliver your message right now.",
         });
         return;
       }
       if (overrideText === undefined) setChatText("");
-      const queued: PendingSend = {
-        job_id: String(data.job_id),
-        text: bodyText,
-        status: "queued",
-        created_at: new Date().toISOString(),
-      };
-      setPending((prev) => [queued, ...prev].slice(0, 12));
       delayRef.current = BASE_POLL_MS;
       setBackingOff(false);
-      void pollMessages();
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const handleFrame = async (raw: string) => {
+        const frame = parseSseFrame(raw);
+        if (!frame) return;
+        let payload: { delta?: unknown; error?: unknown; message?: unknown; ok?: unknown } = {};
+        try {
+          payload = JSON.parse(frame.data);
+        } catch {
+          return;
+        }
+        if (frame.event === "delta" && typeof payload.delta === "string") {
+          accumulated += payload.delta;
+          setActiveTurn({ text: bodyText, reply: accumulated, phase: "streaming" });
+        } else if (frame.event === "done") {
+          turnCompleted = true;
+          await pollMessages();
+          setActiveTurn(null);
+        } else if (frame.event === "error") {
+          streamFailed = true;
+          setActiveTurn({
+            text: bodyText,
+            reply: accumulated,
+            phase: "error",
+            message: typeof payload.message === "string" ? payload.message : DROPPED_STREAM_MESSAGE,
+          });
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary >= 0) {
+          const raw = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          boundary = buffer.indexOf("\n\n");
+          await handleFrame(raw);
+        }
+      }
+      const trailing = buffer.trim();
+      if (trailing) await handleFrame(trailing);
+      if (!streamFailed && !turnCompleted && !deliveryFailed) {
+        await pollMessages();
+        setActiveTurn(null);
+      }
     } catch (err) {
       reportRef.current("sendChat", err);
-      setSendError({ text: bodyText, message: "Network error while sending your message." });
+      if (!accumulated) {
+        deliveryFailed = true;
+        setSendError({ text: bodyText, message: "Network error while sending your message." });
+      } else {
+        streamFailed = true;
+        setActiveTurn({ text: bodyText, reply: accumulated, phase: "error", message: DROPPED_STREAM_MESSAGE });
+      }
     } finally {
+      if (deliveryFailed) setActiveTurn(null);
       setChatBusy(false);
     }
   }
 
-  const visiblePending = useMemo(() => pending.slice(0, 6), [pending]);
+  const showActive = activeTurn !== null;
 
   return (
     <section className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
@@ -214,50 +268,42 @@ export function WebChatConsole({
       )}
 
       <div className="p-5">
-        <div className="max-h-[420px] space-y-2 overflow-y-auto rounded-sm border border-slate-200/80 bg-slate-50/40 p-3">
-          {messages.length === 0 && visiblePending.length === 0 && (
+        <div className="flex max-h-[440px] flex-col gap-3 overflow-y-auto rounded-sm border border-slate-200/80 bg-slate-50/40 p-3">
+          {messages.length === 0 && !showActive && (
             <div className="px-2 py-8 text-center">
               <p className="font-display text-sm font-medium text-slate-700">No messages yet</p>
               <p className="mt-1 text-xs text-slate-500">Send a message to start a conversation with Sifi.</p>
             </div>
           )}
 
-          {visiblePending.map((item) => (
-            <div key={`pending-${item.job_id}`} className="rounded-sm border border-slate-200/80 bg-white px-3 py-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-slate-500">You</span>
-                <span className="text-[10px] text-slate-400">{item.status === "error" ? "Not delivered" : "Sending…"}</span>
-              </div>
-              <p className="mt-2 whitespace-pre-wrap text-sm text-slate-700">{item.text}</p>
-              {item.status === "error" && (
-                <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-rose-700">
-                  <span>Message could not be delivered.</span>
-                  <button
-                    type="button"
-                    onClick={() => void submit(item.text)}
-                    className="rounded-sm border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-800"
-                  >
-                    Retry
-                  </button>
-                </div>
-              )}
-            </div>
-          ))}
-
           {messages.map((m, i) => {
             const degraded = isDegraded(m);
+            const isUser = m.role !== "assistant";
             return (
-              <div key={`${m.job_id || m.created_at || i}-${i}`} className="rounded-sm border border-slate-200/70 bg-white px-3 py-2.5">
-                <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-slate-500">
-                    {m.role === "assistant" ? "Sifi" : "You"}
+              <div
+                key={`${m.job_id || m.created_at || i}-${i}`}
+                className={`flex max-w-[88%] flex-col ${isUser ? "ml-auto items-end" : "mr-auto items-start"}`}
+              >
+                <div className="mb-1 flex items-center gap-2 px-1">
+                  <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-slate-500">
+                    {isUser ? "You" : "Sifi"}
                   </span>
                   {m.created_at && <span className="text-[10px] text-slate-400">{formatTimestamp(m.created_at)}</span>}
                 </div>
-                <p className={`whitespace-pre-wrap text-sm ${degraded ? "text-rose-800" : "text-slate-700"}`}>{m.content}</p>
+                <div
+                  className={`rounded-2xl px-3.5 py-2.5 text-sm shadow-xs ${
+                    isUser
+                      ? "rounded-tr-sm bg-slate-900 text-white"
+                      : degraded
+                        ? "rounded-tl-sm border border-rose-200 bg-rose-50 text-rose-900"
+                        : "rounded-tl-sm border border-slate-200 bg-white text-slate-800"
+                  }`}
+                >
+                  <p className="whitespace-pre-wrap break-words">{m.content}</p>
+                </div>
                 {degraded && (
-                  <div className="mt-2 flex items-center gap-2">
-                    <span className="text-xs text-rose-600">Response temporarily unavailable.</span>
+                  <div className="mt-1.5 flex items-center gap-2 px-1 text-xs text-rose-600">
+                    <span>Response temporarily unavailable.</span>
                     <button
                       type="button"
                       onClick={() => {
@@ -273,6 +319,61 @@ export function WebChatConsole({
               </div>
             );
           })}
+
+          {activeTurn && (
+            <>
+              <div className="ml-auto flex max-w-[88%] flex-col items-end">
+                <div className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-slate-500">You</div>
+                <div className="rounded-2xl rounded-tr-sm bg-slate-900 px-3.5 py-2.5 text-sm text-white shadow-xs">
+                  <p className="whitespace-pre-wrap break-words">{activeTurn.text}</p>
+                  {activeTurn.phase === "connecting" && <span className="mt-1 block text-[10px] text-slate-300">Sending…</span>}
+                </div>
+              </div>
+
+              <div className="mr-auto flex max-w-[88%] flex-col items-start">
+                <div className="mb-1 flex items-center gap-2 px-1">
+                  <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-slate-500">Sifi</span>
+                  {activeTurn.phase === "connecting" && (
+                    <span role="status" className="text-[10px] text-slate-400">Sifi is typing…</span>
+                  )}
+                  {activeTurn.phase === "streaming" && <span className="text-[10px] text-slate-400">Streaming…</span>}
+                </div>
+                <div
+                  className={`rounded-2xl rounded-tl-sm border px-3.5 py-2.5 text-sm shadow-xs ${
+                    activeTurn.phase === "error"
+                      ? "border-rose-200 bg-rose-50 text-rose-900"
+                      : "border-slate-200 bg-white text-slate-800"
+                  }`}
+                >
+                  {activeTurn.phase === "connecting" ? (
+                    <span role="status" className="inline-flex items-center gap-1 py-0.5" aria-label="Sifi is typing">
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-slate-400" />
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-slate-400 [animation-delay:150ms]" />
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-slate-400 [animation-delay:300ms]" />
+                    </span>
+                  ) : (
+                    <p className="whitespace-pre-wrap break-words">
+                      {activeTurn.reply}
+                      {activeTurn.phase === "streaming" && <span className="ml-0.5 inline-block h-3.5 w-1 animate-pulse bg-slate-400 align-middle" />}
+                    </p>
+                  )}
+                </div>
+                {activeTurn.phase === "error" && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2 px-1 text-xs text-rose-600">
+                    <span>{activeTurn.message || DROPPED_STREAM_MESSAGE}</span>
+                    <button
+                      type="button"
+                      disabled={chatBusy}
+                      onClick={() => void submit(activeTurn.text)}
+                      className="rounded-sm border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-800 disabled:opacity-45"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
         </div>
 
         {sendError && (
@@ -315,7 +416,7 @@ export function WebChatConsole({
               disabled={chatBusy || !chatText.trim() || !token}
               className="rounded-sm bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white disabled:opacity-45"
             >
-              {chatBusy ? "Queuing…" : "Send"}
+              {chatBusy ? "Streaming…" : "Send"}
             </button>
           </div>
         </form>
