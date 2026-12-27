@@ -38,13 +38,17 @@ const BACKOFF_FACTOR = 1.6;
 const FLUSH_INTERVAL_MS = 70;
 const DEGRADED_RE = /temporarily unavailable \(([a-z_]+)\)/i;
 const DROPPED_STREAM_MESSAGE = "Response interrupted. You can retry.";
+const MAX_RENDER_MESSAGES = 60;
+const MAX_STREAM_CHARS = 16000;
 
 function messagesSignature(messages: unknown): string {
   if (!Array.isArray(messages)) return "";
   let hash = 2166136261;
-  for (const raw of messages) {
-    const item = raw as ChatMessage;
-    const text = `${item.role}|${item.created_at || ""}|${item.job_id || ""}|${item.status || ""}|${item.content}`;
+  const max = Math.min(messages.length, 200);
+  for (let m = 0; m < max; m += 1) {
+    const item = messages[m] as ChatMessage;
+    const content = String(item?.content || "");
+    const text = `${item?.role || ""}|${item?.created_at || ""}|${item?.job_id || ""}|${item?.status || ""}|${content.length}:${content.slice(0, 64)}:${content.slice(-64)}`;
     for (let i = 0; i < text.length; i += 1) {
       hash ^= text.charCodeAt(i);
       hash = Math.imul(hash, 16777619);
@@ -52,7 +56,7 @@ function messagesSignature(messages: unknown): string {
     hash ^= 0x1f;
     hash = Math.imul(hash, 16777619);
   }
-  return `${messages.length}:${hash >>> 0}`;
+  return `${messages.length}:${max}:${hash >>> 0}`;
 }
 
 function formatTimestamp(value?: string): string {
@@ -78,29 +82,42 @@ function parseSseFrame(frame: string): { event: string; data: string } | null {
   return { event, data: data.join("\n") };
 }
 
-const INLINE_TOKEN_RE = /(\*\*(.+?)\*\*|`([^`]+)`|\*([^*\n]+)\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
+const INLINE_TOKEN_RE_SRC = "(\\*\\*(.+?)\\*\\*|`([^`]+)`|\\*([^*\\n]+)\\*|\\[([^\\]]+)\\]\\((https?:\\/\\/[^\\s)]+)\\))";
 const UNORDERED_RE = /^\s*[-*+]\s+(.+)$/;
 const ORDERED_RE = /^\s*\d+[.)]\s+(.+)$/;
 const HEADING_RE = /^\s*(#{1,4})\s+(.+)$/;
 const QUOTE_RE = /^\s*>\s?(.*)$/;
+const MAX_RENDER_CHARS = 12000;
+const MAX_RENDER_LINES = 220;
+const MAX_INLINE_TOKENS = 400;
 
 function balanceInlineMarkers(content: string): string {
-  const withoutBullets = content.replace(/^\s*[-*+]\s+/gm, "");
+  const limited = content.length > MAX_RENDER_CHARS ? `${content.slice(0, MAX_RENDER_CHARS)}\n…` : content;
+  const withoutBullets = limited.replace(/^\s*[-*+]\s+/gm, "");
   const boldMarkers = (withoutBullets.match(/\*\*/g) || []).length;
-  if (boldMarkers % 2 === 1) return `${content}**`;
+  if (boldMarkers % 2 === 1) return `${limited}**`;
   const italicMarkers = (withoutBullets.replace(/\*\*/g, "").match(/\*/g) || []).length;
-  return italicMarkers % 2 === 1 ? `${content}*` : content;
+  return italicMarkers % 2 === 1 ? `${limited}*` : limited;
 }
 
 function renderInline(text: string, depth = 0): ReactNode[] {
-  if (depth > 2) return [text];
+  if (depth > 2 || text.length > 2000) return [text];
   const nodes: ReactNode[] = [];
+  const re = new RegExp(INLINE_TOKEN_RE_SRC, "g");
   let last = 0;
-  INLINE_TOKEN_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = INLINE_TOKEN_RE.exec(text)) !== null) {
+  let count = 0;
+  while ((match = re.exec(text)) !== null) {
+    if (count++ > MAX_INLINE_TOKENS) {
+      nodes.push(text.slice(last));
+      return nodes;
+    }
+    if (match.index < last) {
+      re.lastIndex = last;
+      continue;
+    }
     if (match.index > last) nodes.push(text.slice(last, match.index));
-    const key = `in-${match.index}-${depth}`;
+    const key = `in-${match.index}-${depth}-${count}`;
     if (match[2] !== undefined) {
       nodes.push(<strong key={key} className="font-semibold text-slate-900">{renderInline(match[2], depth + 1)}</strong>);
     } else if (match[3] !== undefined) {
@@ -115,17 +132,22 @@ function renderInline(text: string, depth = 0): ReactNode[] {
       );
     }
     last = match.index + match[0].length;
+    if (last === match.index) re.lastIndex = last + 1;
   }
   if (last < text.length) nodes.push(text.slice(last));
   return nodes;
 }
 
 const MarkdownContent = memo(function MarkdownContent({ content, degraded = false }: { content: string; degraded?: boolean }) {
-  const lines = balanceInlineMarkers(content.replace(/\r\n/g, "\n")).split("\n");
+  const source = balanceInlineMarkers(content.replace(/\r\n/g, "\n"));
+  const lines = source.length <= MAX_RENDER_CHARS ? source.split("\n") : source.slice(0, MAX_RENDER_CHARS).split("\n");
+  if (lines.length > MAX_RENDER_LINES) lines.length = MAX_RENDER_LINES;
   const blocks: ReactNode[] = [];
   let i = 0;
   let key = 0;
+  let iterations = 0;
   while (i < lines.length) {
+    if (++iterations > MAX_RENDER_LINES + 40) break;
     const line = lines[i];
     if (!line.trim()) {
       i++;
@@ -299,10 +321,11 @@ export function WebChatConsole({
       const data = await res.json();
       if (!mountedRef.current) return false;
       if (Array.isArray(data.messages)) {
-        const signature = messagesSignature(data.messages);
+        const next = data.messages.length > MAX_RENDER_MESSAGES ? data.messages.slice(-MAX_RENDER_MESSAGES) : data.messages;
+        const signature = messagesSignature(next);
         if (signature !== messagesSigRef.current) {
           messagesSigRef.current = signature;
-          setMessages(data.messages);
+          setMessages(next);
         }
         setSyncError(null);
         setInvalidIdentity(false);
@@ -412,8 +435,11 @@ export function WebChatConsole({
           return;
         }
         if (frame.event === "delta" && typeof payload.delta === "string" && payload.delta) {
-          accumulated += payload.delta;
-          pendingDelta += payload.delta;
+          const delta = payload.delta.slice(0, 4000);
+          accumulated += delta;
+          if (accumulated.length > MAX_STREAM_CHARS) accumulated = accumulated.slice(-MAX_STREAM_CHARS);
+          pendingDelta += delta;
+          if (pendingDelta.length > MAX_STREAM_CHARS) pendingDelta = pendingDelta.slice(-MAX_STREAM_CHARS);
           if (flushTimerRef.current === undefined) {
             flushTimerRef.current = window.setTimeout(flushPending, FLUSH_INTERVAL_MS);
           }
@@ -423,16 +449,21 @@ export function WebChatConsole({
         }
       };
 
+      let frameCount = 0;
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
+        if (buffer.length > 128_000) buffer = buffer.slice(-64_000);
         let boundary = buffer.indexOf("\n\n");
         while (boundary >= 0) {
           const raw = buffer.slice(0, boundary);
           buffer = buffer.slice(boundary + 2);
           boundary = buffer.indexOf("\n\n");
           handleFrame(raw);
+          if (++frameCount > 4000) {
+            throw new Error("stream_frame_limit");
+          }
         }
       }
       const trailing = buffer.trim();
