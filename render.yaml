@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: sifi-system
+    runtime: docker
+    dockerfilePath: ./Dockerfile.render
+    healthCheckPath: /health
+    envVars:
+      - key: SIFI_BRIDGE_CWD
+        value: /app
+      - key: SIFI_PYTHON_BIN
+        value: python3
+      - key: SIFI_ALLOW_DESTRUCTIVE
+        value: "false"
+      - key: SIFI_ALLOW_PLAINTEXT_HOST
+        value: "false"
+      - key: GROQ_API_KEY
+        sync: false
+      - key: SIFI_HOST_BASE_URL
+        sync: false
+      - key: SIFI_HOST_TOKEN
+        sync: false
+      - key: SIFI_ALLOWED_SENDER_IDS
+        sync: false

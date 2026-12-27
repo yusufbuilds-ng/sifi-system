@@ -1,0 +1,27 @@
+FROM node:20-bookworm-slim
+
+ENV NODE_ENV=production \
+    PYTHONUNBUFFERED=1 \
+    PORT=10000 \
+    SIFI_BRIDGE_CWD=/app \
+    SIFI_PYTHON_BIN=python3 \
+    SIFI_ALLOW_DESTRUCTIVE=false \
+    SIFI_ALLOW_PLAINTEXT_HOST=false
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY sifi/ ./sifi/
+
+WORKDIR /app/apps/node-bff
+COPY apps/node-bff/package.json apps/node-bff/package-lock.json ./
+RUN npm ci --include=dev
+
+COPY apps/node-bff/tsconfig.json ./
+COPY apps/node-bff/src/ ./src/
+RUN npm run build && npm prune --omit=dev
+
+WORKDIR /app
+CMD ["node", "apps/node-bff/dist/index.js"]
