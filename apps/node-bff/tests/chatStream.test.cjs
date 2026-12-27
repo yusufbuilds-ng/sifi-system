@@ -492,6 +492,8 @@ test("GET /api/chat/messages scopes tenant, limits rows, and projects bounded co
     assert.ok(select);
     assert.match(select.q, /LEFT\(content,\s*4000\)/);
     assert.match(select.q, /ORDER BY created_at DESC/);
+    assert.match(select.q, /CASE role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1/);
+    assert.match(select.q, /id DESC/);
     assert.match(select.q, /LIMIT 50/);
     assert.deepEqual(select.params, [TENANT, `web:${TENANT}`]);
     const scopeIdx = db.events.findIndex((e) => e.q.startsWith("SELECT set_config('app.tenant_id'"));
@@ -499,6 +501,47 @@ test("GET /api/chat/messages scopes tenant, limits rows, and projects bounded co
     const commitIdx = db.events.findIndex((e) => e.q === "COMMIT");
     const releaseIdx = db.events.findIndex((e) => e.q === "RELEASE");
     assert.ok(scopeIdx >= 0 && scopeIdx < selectIdx && selectIdx < commitIdx && commitIdx < releaseIdx);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("GET /api/chat/messages keeps user before assistant when created_at timestamps tie", async () => {
+  const ts = "2026-01-01T00:00:00.000Z";
+  const rowsDesc = [
+    { role: "assistant", content: "A2", created_at: ts, metadata: {} },
+    { role: "user", content: "Q2", created_at: ts, metadata: {} },
+    { role: "assistant", content: "A1", created_at: "2025-12-31T23:59:59.000Z", metadata: {} },
+    { role: "user", content: "Q1", created_at: "2025-12-31T23:59:59.000Z", metadata: {} },
+  ]; // deterministic DB order: newest created_at first, then assistant before user for same timestamp
+  const db = {
+    async connect() {
+      let scoped = null;
+      return {
+        query: async (sql, params = []) => {
+          const q = String(sql);
+          if (q.startsWith("SELECT set_config('app.tenant_id'")) { scoped = String(params[0]); return { rows: [] }; }
+          if (q.includes("FROM public.chat_history")) {
+            if (scoped !== TENANT) throw new Error("RLS_NOT_SCOPED");
+            return { rows: rowsDesc };
+          }
+          return { rows: [] };
+        },
+        release() {},
+      };
+    },
+  };
+  const srv = await startRouter(db);
+  try {
+    const res = await nativeFetch(`${srv.base}/api/chat/messages`);
+    assert.equal(res.status, 200);
+    const parsed = await res.json();
+    assert.deepEqual(parsed.messages.map((m) => `${m.role}:${m.content}`), [
+      "user:Q1",
+      "assistant:A1",
+      "user:Q2",
+      "assistant:A2",
+    ]);
   } finally {
     await srv.close();
   }

@@ -497,7 +497,9 @@ export function createChatRouter(deps: {
                 ) AS metadata
          FROM public.chat_history
          WHERE tenant_id = $1::uuid AND external_user_id = $2
-         ORDER BY created_at DESC
+         ORDER BY created_at DESC,
+                  CASE role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 WHEN 'system' THEN 2 WHEN 'tool' THEN 3 ELSE 9 END DESC,
+                  id DESC
          LIMIT 50`,
         [tenantId, webIdentity(tenantId)]
       );
