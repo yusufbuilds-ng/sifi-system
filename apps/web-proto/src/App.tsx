@@ -1101,7 +1101,7 @@ export function App() {
                     <code className="block flex-1 overflow-x-auto rounded-sm border border-slate-200 bg-slate-50 px-3 py-2 font-mono-ui text-xs text-slate-900">sudo sifi-agent enroll</code>
                     <button type="button" onClick={() => void copyText("sudo sifi-agent enroll", "Enroll command")} className="rounded-sm border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Copy</button>
                   </div>
-                  <p className="mt-1 text-xs text-slate-500">Prompts hidden for your enrollment token and starts sifi.service after verification. {enrollOrigin ? `API origin: ${enrollOrigin}` : "Default API origin: https://sifi-system.onrender.com"}</p>
+                  <p className="mt-1 text-xs text-slate-500">Prompts hidden for your enrollment token and starts sifi.service after verification. {enrollOrigin ? `API origin: ${enrollOrigin}` : "Default API origin: https://16.171.66.192.nip.io"}</p>
                 </div>
               </div>
             </section>
