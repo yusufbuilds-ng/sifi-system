@@ -231,8 +231,8 @@ test("POST /api/chat streams Groq gpt-oss-120b deltas with read-only sanitized h
     assert.equal(captured.body.stream, true);
     assert.equal(captured.body.tools, undefined);
     const system = captured.body.messages.find((m) => m.role === "system").content;
-    assert.match(system, /read-only advisory/i);
-    assert.match(system, /never emit tool calls or remote shell commands/i);
+    assert.match(system, /allowlisted authenticated actions only/i);
+    assert.match(system, /never emit raw shell\/PowerShell commands for execution|never bypass allowlists/i);
     assert.match(system, /web-01/);
     assert.ok(!system.includes("supersecretvalue123"));
     assert.ok(!system.includes("sifi_host_abcdef1234567890"));
@@ -340,14 +340,14 @@ test("OS question is deterministically grounded in injected Ubuntu 26.04.1 LTS /
   }
 });
 
-test("identity question states read-only boundary AND enrolled host summary without generic blurb", async () => {
+test("identity question states SIFI boundary AND enrolled host summary without generic blurb", async () => {
   delete process.env.GROQ_MODEL;
   process.env.GROQ_API_KEY = "test-groq-key";
   const expected =
-    "I am SIFI, a read-only advisory assistant. Enrolled host sifi-prod-01 (host_id 77777777-7777-4777-8777-777777777777) " +
+    "I am SIFI. I can use allowlisted authenticated actions with confirmation for destructive steps. Enrolled host sifi-prod-01 (host_id 77777777-7777-4777-8777-777777777777) " +
     "runs Ubuntu 26.04.1 LTS / 6.14.0-37-generic, heartbeat online, firewall ufw active, 2 open high/critical findings.";
   const captured = groqStubAnsweringFromSystem((system) =>
-    /read-only advisory/i.test(system) &&
+    /allowlisted authenticated actions only/i.test(system) &&
     system.includes(`host_id: ${HOST_ID}`) &&
     system.includes("Ubuntu 26.04.1 LTS / 6.14.0-37-generic") &&
     system.includes("heartbeat status: online") &&
@@ -369,10 +369,41 @@ test("identity question states read-only boundary AND enrolled host summary with
     assert.equal(answer, expected);
     assert.ok(!answer.includes("generic assistant"));
     const system = captured.body.messages.find((m) => m.role === "system").content;
-    assert.match(system, /read-only advisory boundary AND the currently enrolled tenant host summary/);
+    assert.match(system, /SIFI boundary .*currently enrolled tenant host summary/i);
     assert.match(system, /never answer with a detached generic blurb/);
     assert.ok(!system.includes("supersecretvalue123"));
   } finally {
+    await srv.close();
+  }
+});
+
+test("action-capable request routes through SIFI bridge and does not call Groq", async () => {
+  process.env.GROQ_API_KEY = "test-groq-key";
+  const originalSpawn = require("node:child_process").spawn;
+  let groqCalled = 0;
+  global.fetch = async () => { groqCalled += 1; throw new Error("groq should not be called"); };
+  // mock bridge by stubbing runSifiBridge via env-driven python script is complex; instead inject via router-level module override not available.
+  // Use a fake python that prints JSON.
+  process.env.SIFI_PYTHON_BIN = process.execPath;
+  process.env.SIFI_BRIDGE_SCRIPT = require("node:path").join(process.cwd(), "tests", "fixtures", "fake-bridge-ok.cjs");
+  const db = makeDb([enrolledHost()]);
+  const srv = await startRouter(db);
+  try {
+    const res = await nativeFetch(`${srv.base}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "check host status" }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    const answer = readSseDeltas(body);
+    assert.match(answer, /Action executed \(host\.status\)/);
+    assert.match(body, /"mode":"action"/);
+    assert.equal(groqCalled, 0);
+    assert.equal(db.inserts.length, 1);
+  } finally {
+    process.env.SIFI_PYTHON_BIN = "python3";
+    delete process.env.SIFI_BRIDGE_SCRIPT;
     await srv.close();
   }
 });

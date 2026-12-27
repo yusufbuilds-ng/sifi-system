@@ -5,21 +5,23 @@ import { requireIdentity } from "./identityAuth.js";
 import { createPgPool } from "./dbConfig.js";
 import { redactLogText } from "./logRedact.js";
 import { resolveActiveWebChannelConnection, webIdentity } from "./webChannel.js";
+import { detectHostAction, runSifiBridge } from "./sifiActionBridge.js";
 
 const DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1";
 const DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b";
 
-const READ_ONLY_SYSTEM_PROMPT =
-  "You are SIFI, a read-only advisory assistant for this workspace, grounded in the live tenant host/probe " +
-  "snapshot supplied with every request. Never emit tool calls or remote shell commands, never execute or " +
-  "claim to have executed host changes, and never request or reveal secrets, tokens, credentials, or agent.env " +
-  "contents. When asked who or what you are, your capabilities, or workspace status, state the read-only " +
-  "advisory boundary AND the currently enrolled tenant host summary from the injected probe snapshot " +
-  "(hostname, host_id, OS/kernel, heartbeat status, active units, firewall, and open/high findings count) " +
-  "when hosts exist; never answer with a detached generic blurb. Answer OS, kernel, service/unit, firewall, " +
-  "heartbeat, and security-finding questions directly from the injected probe snapshot, quoting exact values " +
-  "from it; never claim you have no server awareness when a host snapshot is present. If asked to run commands, " +
-  "install software, or modify a server, state that SIFI Chat is read-only/advisory and offer safe manual review steps.";
+const SYSTEM_PROMPT =
+  "You are SIFI, the workspace assistant for this tenant, grounded in the live tenant host/probe snapshot " +
+  "supplied with every request. You can answer from live host context and, when an authenticated backend action " +
+  "bridge is available, request/perform only allowlisted host actions through the controlled bridge (never direct shell). " +
+  "Never emit raw shell/PowerShell commands for execution, never bypass allowlists/auth/gates, and never request or reveal " +
+  "secrets, tokens, credentials, or agent.env contents. For destructive or ambiguous actions, require explicit confirmation " +
+  "and report approval/block status clearly. When asked who or what you are, your capabilities, or workspace status, state " +
+  "the SIFI boundary (allowlisted authenticated actions only; destructive actions require confirmation) AND the currently " +
+  "enrolled tenant host summary from the injected probe snapshot (hostname, host_id, OS/kernel, heartbeat status, active units, " +
+  "firewall, and open/high findings count) when hosts exist; never answer with a detached generic blurb. Answer OS, kernel, " +
+  "service/unit, firewall, heartbeat, and security-finding questions directly from the injected probe snapshot, quoting exact " +
+  "values from it; never claim you have no server awareness when a host snapshot is present.";
 
 const SENSITIVE_KEY_RE = /secret|token|password|api[_-]?key|private|credential|authorization|environ|\benv\b|\.env/i;
 const SECRET_ASSIGNMENT_RE = /(SIFI_AGENT_HOST_SECRET|GROQ_API_KEY|LLM_API_KEY|TELEGRAM_BOT_TOKEN|SESSION_SIGNING_SECRET|CHANNEL_CREDENTIALS_KEY|POSTGRES_PASSWORD|REDIS_PASSWORD|SIFI_ENROLL_TOKEN)\s*[=:]\s*\S+/gi;
@@ -71,6 +73,25 @@ type HostSnapshot = {
 
 function asText(value: unknown, limit = 160): string {
   return typeof value === "string" ? value.trim().slice(0, limit) : "";
+}
+
+function formatBridgeAnswer(action: string, bridge: { ok: boolean; status?: string; error?: string | null; message?: string; output?: unknown }): string {
+  const status = String(bridge?.status || (bridge?.ok ? "executed" : "error"));
+  if (status === "executed" && bridge?.ok) {
+    const out = bridge.output && typeof bridge.output === "object" ? JSON.stringify(bridge.output) : "";
+    const compact = out.length > 1200 ? out.slice(0, 1200) + "..." : out;
+    return compact ? `Action executed (${action}). Result: ${compact}` : `Action executed (${action}).`;
+  }
+  if (status === "approval_required") {
+    const reason = String(bridge?.error || "confirmation_required");
+    return `Action blocked pending approval (${action}). Reason: ${reason}. Confirm the action explicitly to continue.`;
+  }
+  if (status === "blocked") {
+    const reason = String(bridge?.error || "blocked");
+    return `Action blocked (${action}). Reason: ${reason}.`;
+  }
+  const reason = String(bridge?.error || "action_failed");
+  return `Action could not be completed (${action}). Reason: ${reason}.`;
 }
 
 function asObject(value: unknown): Record<string, unknown> {
@@ -405,11 +426,41 @@ export function createChatRouter(deps: {
     const externalUserId = webIdentity(tenantId);
     const context = await loadChatContext(activeDb, tenantId, externalUserId);
     const hostContextBlock = context.hosts.length
-      ? "\n\nLIVE READ-ONLY TENANT HOST/PROBE SNAPSHOT (authoritative; answer directly from these values):\n" +
+      ? "\n\nLIVE TENANT HOST/PROBE SNAPSHOT (authoritative; answer directly from these values):\n" +
         `${formatHostSummary(context.hosts)}\n\nSanitized probe JSON:\n${JSON.stringify(context.hosts)}`
-      : "\n\nLIVE READ-ONLY TENANT HOST/PROBE SNAPSHOT: no enrolled hosts are currently reporting.";
+      : "\n\nLIVE TENANT HOST/PROBE SNAPSHOT: no enrolled hosts are currently reporting.";
+
+    // Capability-aware action routing: allowlisted safe actions can execute via authenticated bridge.
+    const action = detectHostAction(text);
+    if (action) {
+      const bridge = await runSifiBridge({
+        action: action.action,
+        args: action.args,
+        sender_id: webIdentity(tenantId),
+        tenant_id: tenantId,
+        destructive: action.destructive,
+        confirmed_destructive: req.body?.confirmed_destructive === true,
+        editor_approved: req.body?.editor_approved === true,
+        human_override: req.body?.human_override === true,
+      });
+      const answer = formatBridgeAnswer(action.action, bridge);
+      res.status(200);
+      res.set({
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+      res.flushHeaders?.();
+      res.write(`event: delta\ndata: ${JSON.stringify({ delta: answer })}\n\n`);
+      res.write(`event: done\ndata: ${JSON.stringify({ ok: true, mode: "action", status: bridge.status || (bridge.ok ? "executed" : "error") })}\n\n`);
+      await persistChatTurns(activeDb, tenantId, channelId, externalUserId, text, answer);
+      res.end();
+      return;
+    }
+
     const messages: ChatTurn[] = [
-      { role: "system", content: READ_ONLY_SYSTEM_PROMPT + hostContextBlock },
+      { role: "system", content: SYSTEM_PROMPT + hostContextBlock },
       ...context.history,
       { role: "user", content: redactContextText(text, 4000) },
     ];
