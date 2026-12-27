@@ -484,15 +484,26 @@ export function createChatRouter(deps: {
       await client.query("BEGIN");
       await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
       const result = await client.query(
-        `SELECT role, content, created_at, metadata
+        `SELECT role,
+                LEFT(content, 4000) AS content,
+                created_at,
+                jsonb_build_object(
+                  'status', metadata->>'status',
+                  'fallback_reason', metadata->>'fallback_reason',
+                  'retryable', CASE
+                    WHEN jsonb_typeof(metadata->'retryable') = 'boolean' THEN (metadata->>'retryable')::boolean
+                    ELSE NULL
+                  END
+                ) AS metadata
          FROM public.chat_history
          WHERE tenant_id = $1::uuid AND external_user_id = $2
-         ORDER BY created_at ASC
-         LIMIT 100`,
+         ORDER BY created_at DESC
+         LIMIT 50`,
         [tenantId, webIdentity(tenantId)]
       );
       await client.query("COMMIT");
-      res.json({ messages: result.rows || [] });
+      const rows = Array.isArray(result.rows) ? result.rows.slice().reverse() : [];
+      res.json({ messages: rows });
     } catch (err) {
       await client.query("ROLLBACK").catch(() => undefined);
       throw err;

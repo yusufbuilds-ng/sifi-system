@@ -329,8 +329,11 @@ export function WebChatConsole({
         }
         setSyncError(null);
         setInvalidIdentity(false);
+        return true;
       }
-      return true;
+      reportRef.current("pollMessages shape", "messages_not_array");
+      setSyncError("Reconnecting…");
+      return false;
     } catch (err) {
       if (mountedRef.current) {
         reportRef.current("pollMessages", err);

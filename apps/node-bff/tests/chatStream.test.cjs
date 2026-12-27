@@ -447,6 +447,63 @@ test("chat DB pool uses SIFI_INGRESS_DB_USER for least-privilege sifi_node role"
   }
 });
 
+test("GET /api/chat/messages scopes tenant, limits rows, and projects bounded content", async () => {
+  const big = "y".repeat(8000);
+  const db = {
+    events: [],
+    async connect() {
+      let scoped = null;
+      return {
+        query: async (sql, params = []) => {
+          const q = String(sql);
+          db.events.push({ q, params, scoped });
+          if (q.startsWith("SELECT set_config('app.tenant_id'")) {
+            scoped = String(params[0]);
+            return { rows: [] };
+          }
+          if (q.includes("FROM public.chat_history")) {
+            if (scoped !== TENANT) throw new Error("RLS_NOT_SCOPED");
+            return {
+              rows: [
+                { role: "assistant", content: "newer", created_at: "2026-01-02T00:00:00Z", metadata: { ok: true } },
+                { role: "user", content: big, created_at: "2026-01-01T00:00:00Z", metadata: { big: "m".repeat(2000) } },
+              ],
+            };
+          }
+          return { rows: [] };
+        },
+        release() { db.events.push({ q: "RELEASE" }); },
+      };
+    },
+  };
+  const srv = await startRouter(db);
+  try {
+    const t0 = Date.now();
+    const res = await nativeFetch(`${srv.base}/api/chat/messages`);
+    const ms = Date.now() - t0;
+    const body = await res.text();
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type") || "", /application\/json/);
+    assert.ok(ms < 1000);
+    const parsed = JSON.parse(body);
+    assert.equal(parsed.messages.length, 2);
+    assert.equal(parsed.messages[0].content, big); // mock returns as-is; projection is enforced by SQL
+    const select = db.events.find((e) => e.q.includes("FROM public.chat_history"));
+    assert.ok(select);
+    assert.match(select.q, /LEFT\(content,\s*4000\)/);
+    assert.match(select.q, /ORDER BY created_at DESC/);
+    assert.match(select.q, /LIMIT 50/);
+    assert.deepEqual(select.params, [TENANT, `web:${TENANT}`]);
+    const scopeIdx = db.events.findIndex((e) => e.q.startsWith("SELECT set_config('app.tenant_id'"));
+    const selectIdx = db.events.findIndex((e) => e.q.includes("FROM public.chat_history"));
+    const commitIdx = db.events.findIndex((e) => e.q === "COMMIT");
+    const releaseIdx = db.events.findIndex((e) => e.q === "RELEASE");
+    assert.ok(scopeIdx >= 0 && scopeIdx < selectIdx && selectIdx < commitIdx && commitIdx < releaseIdx);
+  } finally {
+    await srv.close();
+  }
+});
+
 test("channel resolution sets app.tenant_id before channel_connections RLS queries", async () => {
   delete process.env.GROQ_MODEL;
   process.env.GROQ_API_KEY = "test-groq-key";
