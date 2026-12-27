@@ -134,10 +134,9 @@ export function App() {
     const configured = (env?.VITE_NODE_BFF_ORIGIN || env?.VITE_API_ORIGIN || "").trim().replace(/\/+$/, "");
     if (configured) return configured;
     if (typeof window === "undefined") return "";
-    const apiProxyConfigured =
-      env?.VITE_API_PROXY === "true" ||
-      window.location.port === "5173" ||
-      !window.location.hostname.endsWith(".netlify.app");
+    const host = window.location.hostname;
+    const frontendHost = host.endsWith(".netlify.app") || host.endsWith(".vercel.app");
+    const apiProxyConfigured = env?.VITE_API_PROXY === "true" || window.location.port === "5173" || frontendHost;
     return apiProxyConfigured ? window.location.origin : "";
   }, []);
   const installCommand = useMemo(() => {

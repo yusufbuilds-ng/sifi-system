@@ -145,7 +145,7 @@ function resolveEnrollOrigin(req: Request): string {
   const configured = (process.env.NODE_BFF_ORIGIN || process.env.SIFI_PUBLIC_API_ORIGIN || "").trim().replace(/\/+$/, "");
   if (configured) return configured;
   const host = String(req.header("x-forwarded-host") || req.header("host") || "").split(",")[0].trim();
-  if (host && !host.includes("netlify.app")) {
+  if (host && !host.includes("netlify.app") && !host.includes("vercel.app")) {
     const proto = String(req.header("x-forwarded-proto") || "").split(",")[0].trim() || req.protocol || "https";
     return `${proto}://${host}`;
   }

@@ -98,7 +98,7 @@ def main() -> int:
     parser.add_argument("--webhook-port", type=int, default=int(os.getenv("WEB_CHAT_WEBHOOK_PORT", "8791")))
     args = parser.parse_args()
 
-    default_base = "http://127.0.0.1:4000" if args.local else "https://sifi-system.netlify.app"
+    default_base = "http://127.0.0.1:4000" if args.local else "https://sifi-system.vercel.app"
     base_url = args.base_url or os.getenv("WEB_CHAT_BASE_URL") or default_base
     token = args.token
     if not token and args.token_file:
