@@ -1,3 +1,4 @@
+import { requireAdmin } from "./rbac.js";
 import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { Pool } from "pg";
@@ -298,7 +299,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
   const requireAuth = options.identityMiddleware ?? requireIdentity;
   const router = Router();
 
-  router.get("/api/agent/enrollment-tokens", requireAuth, asyncRoute(async (req: IdentityRequest, res) => {
+  router.get("/api/agent/enrollment-tokens", requireAuth, requireAdmin, asyncRoute(async (req: IdentityRequest, res) => {
     const tenantId = req.tenantId!;
     const actor = actorFrom(req);
     const client = await db.connect();
@@ -333,7 +334,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
     }
   }));
 
-  router.post("/api/agent/enrollment-tokens", requireAuth, asyncRoute(async (req: IdentityRequest, res) => {
+  router.post("/api/agent/enrollment-tokens", requireAuth, requireAdmin, asyncRoute(async (req: IdentityRequest, res) => {
     const tenantId = req.tenantId!;
     const actor = actorFrom(req);
     const parsed = parseCreateTokenInput(asObject(req.body));
@@ -377,7 +378,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
     }
   }));
 
-  router.patch("/api/agent/enrollment-tokens/:id", requireAuth, asyncRoute(async (req: IdentityRequest, res) => {
+  router.patch("/api/agent/enrollment-tokens/:id", requireAuth, requireAdmin, asyncRoute(async (req: IdentityRequest, res) => {
     const tenantId = req.tenantId!;
     const actor = actorFrom(req);
     const tokenId = asString(req.params?.id, 64);
@@ -506,10 +507,10 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
     }
   }
 
-  router.post("/api/agent/enrollment-tokens/:id/revoke", requireAuth, asyncRoute(revokeToken));
-  router.delete("/api/agent/enrollment-tokens/:id", requireAuth, asyncRoute(revokeToken));
+  router.post("/api/agent/enrollment-tokens/:id/revoke", requireAuth, requireAdmin, asyncRoute(revokeToken));
+  router.delete("/api/agent/enrollment-tokens/:id", requireAuth, requireAdmin, asyncRoute(revokeToken));
 
-  router.get("/api/agent/auth-token", requireAuth, asyncRoute(async (req: IdentityRequest, res) => {
+  router.get("/api/agent/auth-token", requireAuth, requireAdmin, asyncRoute(async (req: IdentityRequest, res) => {
     const tenantId = req.tenantId!;
     const client = await db.connect();
     try {
@@ -541,7 +542,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
     }
   }));
 
-  router.post("/api/agent/auth-token/regenerate", requireAuth, asyncRoute(async (req: IdentityRequest, res) => {
+  router.post("/api/agent/auth-token/regenerate", requireAuth, requireAdmin, asyncRoute(async (req: IdentityRequest, res) => {
     const tenantId = req.tenantId!;
     const actor = actorFrom(req);
     const token = generateEnrollmentToken();
@@ -582,7 +583,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
     }
   }));
 
-  router.post("/api/agent/tokens", requireAuth, asyncRoute(async (req: IdentityRequest, res) => {
+  router.post("/api/agent/tokens", requireAuth, requireAdmin, asyncRoute(async (req: IdentityRequest, res) => {
     const tenantId = req.tenantId!;
     const actor = actorFrom(req);
     const label = asString(req.body?.label, 120);
@@ -618,7 +619,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
     }
   }));
 
-  router.get("/api/agent/hosts", requireAuth, asyncRoute(async (req: IdentityRequest, res) => {
+  router.get("/api/agent/hosts", requireAuth, requireAdmin, asyncRoute(async (req: IdentityRequest, res) => {
     const tenantId = req.tenantId!;
     const limitRaw = Number(req.query?.limit ?? 50);
     const limit = Number.isFinite(limitRaw) ? Math.min(200, Math.max(1, Math.trunc(limitRaw))) : 50;
@@ -709,17 +710,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
       if (resolved.rows[0]) {
         tenantId = String(resolved.rows[0].tenant_id);
         if (resolved.rows[0].reusable) multiTokenId = String(resolved.rows[0].token_id);
-      } else if (MULTI_ENROLL_TOKEN_RE.test(enrollmentToken)) {
-        const legacy = await client.query<{ id: string; tenant_id: string; token_hash: string }>(
-          `SELECT id, tenant_id, token_hash FROM public.tenant_auth_tokens
-           WHERE token_hash = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())
-           LIMIT 1`,
-          [tokenHash]
-        );
-        if (legacy.rows[0] && timingSafeEqualHex(legacy.rows[0].token_hash, tokenHash)) {
-          tenantId = String(legacy.rows[0].tenant_id);
-        }
-      } else {
+      } else if (!MULTI_ENROLL_TOKEN_RE.test(enrollmentToken)) {
         const consumed = await client.query<{ token_id: string; tenant_id: string }>(
           "SELECT token_id, tenant_id FROM public.consume_agent_enrollment_token($1)",
           [tokenHash]
@@ -792,11 +783,6 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
         await client.query(
           "UPDATE public.agent_enrollment_tokens SET used_by_host_id = $2::uuid, last_used_at = now() WHERE id = $1::uuid",
           [legacyTokenId, hostId]
-        );
-      } else {
-        await client.query(
-          "UPDATE public.tenant_auth_tokens SET last_used_at = now() WHERE tenant_id = $1::uuid AND token_hash = $2",
-          [tenantId, tokenHash]
         );
       }
 

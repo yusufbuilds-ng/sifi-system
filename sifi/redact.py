@@ -12,6 +12,7 @@ ASSIGN_RE = re.compile(r"(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|KEY)[A-Z0-9_]
 
 def redact_text(value: str, *, limit: int = 4000) -> str:
     text = str(value or "")
+    text = re.sub(r"(?:gsk_|sk-)[A-Za-z0-9_-]{8,}", "[REDACTED]", text)
     text = BEARER_RE.sub("Bearer [REDACTED]", text)
     text = TOKEN_RE.sub("[REDACTED_TOKEN]", text)
     text = ASSIGN_RE.sub(r"\1=[REDACTED]", text)

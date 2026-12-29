@@ -1,3 +1,4 @@
+import { requireAdmin } from "./rbac.js";
 import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { Pool } from "pg";
@@ -145,7 +146,7 @@ function asyncRoute(handler: (req: IdentityRequest, res: Response) => Promise<un
 
 export const billingRouter = Router();
 
-billingRouter.get("/api/billing/status", requireIdentity, asyncRoute(async (req, res) => {
+billingRouter.get("/api/billing/status", requireIdentity, requireAdmin, asyncRoute(async (req, res) => {
   const tenantId = req.tenantId!;
   const client = await getPool().connect();
   try {
@@ -187,7 +188,7 @@ billingRouter.get("/api/billing/status", requireIdentity, asyncRoute(async (req,
   }
 }));
 
-billingRouter.post("/api/billing/checkout", requireIdentity, asyncRoute(async (req, res) => {
+billingRouter.post("/api/billing/checkout", requireIdentity, requireAdmin, asyncRoute(async (req, res) => {
   const tenantId = req.tenantId!;
   const requestedPlan = String(req.body?.plan_code || "");
   if (!isPlanCode(requestedPlan)) {
@@ -213,7 +214,7 @@ billingRouter.post("/api/billing/checkout", requireIdentity, asyncRoute(async (r
   return res.json({ ok: true, url });
 }));
 
-billingRouter.post("/api/billing/portal", requireIdentity, asyncRoute(async (req, res) => {
+billingRouter.post("/api/billing/portal", requireIdentity, requireAdmin, asyncRoute(async (req, res) => {
   const tenantId = req.tenantId!;
   const row = await loadBillingRow(tenantId);
   if (!row?.stripe_customer_id) return res.status(409).json({ ok: false, error: "billing_not_ready" });

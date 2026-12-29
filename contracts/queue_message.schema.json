@@ -13,6 +13,7 @@
     "timestamp"
   ],
   "properties": {
+    "member_id": { "type": "string", "format": "uuid" },
     "job_id": { "type": "string" },
     "direction": { "type": "string", "enum": ["inbound", "outbound"] },
     "tenant_id": { "type": "string", "format": "uuid" },

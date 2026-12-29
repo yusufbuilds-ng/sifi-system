@@ -4,8 +4,9 @@ export interface ChannelResolverClient {
   query(sql: string, params?: unknown[]): Promise<{ rows: Array<Record<string, unknown>>; rowCount?: number | null }>;
 }
 
-export function webIdentity(tenantId: string): string {
-  return `web:${tenantId}`;
+export function webIdentity(tenantId: string, userId: string): string {
+  if (!userId) throw new Error("user_required");
+  return `web:${tenantId}:${userId}`;
 }
 
 export function webChannelId(tenantId: string): string {
@@ -28,7 +29,7 @@ export async function resolveActiveWebChannelConnection(
   tenantId: string,
   boundConnectionId?: string | null
 ): Promise<string | null> {
-  const externalId = webIdentity(tenantId);
+  const externalId = `web:${tenantId}`;
   const deterministicId = webChannelId(tenantId);
   const hint = typeof boundConnectionId === "string" ? boundConnectionId.trim() : "";
   if (hint) {

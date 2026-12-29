@@ -24,7 +24,10 @@ export function extractLinkCode(text: string): string | null {
 }
 
 export const redisConnection = getRedisConnectionConfig();
-export const inboundQueue = new Queue<InboundEventJob>("sifi-inbound", {
+export const inboundQueue = new Queue<InboundEventJob | {
+  job_id:string; member_id:string; direction:"inbound"; tenant_id:string; channel_type:"telegram";
+  channel_connection_id:string; external_user_id:string; external_chat_id:string; text:string; timestamp:string;
+}>("sifi-inbound", {
   connection: redisConnection,
 });
 

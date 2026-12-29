@@ -25,7 +25,14 @@ export async function runSifiBridge(payload: Record<string, unknown>): Promise<B
   return await new Promise<BridgeResult>((resolve) => {
     const child = spawn(python, args, {
       cwd,
-      env: process.env,
+      env: {
+        ...Object.fromEntries(["SIFI_BRIDGE_TENANT_ID", "SIFI_HOST_BASE_URL", "SIFI_HOST_TOKEN", "SIFI_HOST_CLIENT_ID",
+          "SIFI_ALLOWED_TOOLS", "SIFI_ALLOWED_SENDER_IDS", "SIFI_ALLOWED_DB_TARGETS"]
+          .filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])),
+        SIFI_ALLOW_DESTRUCTIVE: "false",
+        SIFI_APPROVAL_ID: String(payload.approval_id || ""),
+        PYTHONNOUSERSITE: "1",
+      },
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";

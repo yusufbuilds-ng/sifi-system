@@ -1,3 +1,4 @@
+import {telegramActor} from "./tenantResolver.js";
 import dns from "node:dns";
 import net from "node:net";
 dns.setDefaultResultOrder("ipv4first");
@@ -15,6 +16,7 @@ const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface OutboundJobData {
+  member_id?: string;
   job_id?: string;
   direction?: string;
   tenant_id?: string;
@@ -287,6 +289,9 @@ export function startOutboundWorker(): Worker<OutboundJobData> {
       );
       const token = decryptBotToken(conn.encrypted_credentials);
       if (channelType === "telegram") {
+        const actor = await telegramActor(connectionId,Number(chatId),Number(chatId));
+        if (!actor || actor.tenant_id !== tenantId || actor.user_id !== data.member_id || String(Number(chatId)) !== chatId)
+          return {delivered:false,mode:"membership_revoked"};
         await sendTelegramMessage(token, chatId, text);
       } else if (channelType === "slack") {
         await sendSlackMessage(token, chatId, text);

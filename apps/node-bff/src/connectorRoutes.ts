@@ -1,3 +1,4 @@
+import { requireAdmin } from "./rbac.js";
 import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { Pool, type PoolClient } from "pg";
@@ -8,26 +9,18 @@ import {
   CONNECTOR_COMMANDS,
   CONNECTOR_LIMITS,
   PLAN_CONNECTOR_SCOPES,
-  isConnectorCommand,
   isConnectorScope,
   planAllowsScope,
-  validateConnectorArgs,
   type ConnectorPlanCode,
   type ConnectorScope,
 } from "./connectorPolicy.js";
 import {
-  checkConnectorRateLimit,
-  connectorCommandQueue,
   connectorResultQueue,
-  consumeConnectorLease,
   consumeResultToken,
-  getConnectorBreaker,
   getStoredResult,
   hashConnectorToken,
   issueConnectorLease,
-  registerResultToken,
   setStoredResult,
-  type ConnectorCommandJob,
   type ConnectorResultJob,
 } from "./connectorQueue.js";
 
@@ -129,7 +122,7 @@ async function audit(
 
 export const connectorRouter = Router();
 
-connectorRouter.get("/api/connectors/policy", requireIdentity, asyncRoute(async (req, res) => {
+connectorRouter.get("/api/connectors/policy", requireIdentity, requireAdmin, asyncRoute(async (req, res) => {
   const tenantId = req.tenantId!;
   const sub = await loadSubscription(tenantId);
   if (!activeSubscription(sub)) {
@@ -142,7 +135,7 @@ connectorRouter.get("/api/connectors/policy", requireIdentity, asyncRoute(async 
   return res.json({ ok: true, plan_code: sub.plan_code, scopes, commands });
 }));
 
-connectorRouter.post("/api/connectors/lease", requireIdentity, asyncRoute(async (req, res) => {
+connectorRouter.post("/api/connectors/lease", requireIdentity, requireAdmin, asyncRoute(async (req, res) => {
   const tenantId = req.tenantId!;
   const sub = await loadSubscription(tenantId);
   if (!activeSubscription(sub)) {
@@ -193,102 +186,7 @@ connectorRouter.post("/api/connectors/lease", requireIdentity, asyncRoute(async 
   });
 }));
 
-connectorRouter.post("/api/connectors/commands", requireIdentity, asyncRoute(async (req, res) => {
-  const tenantId = req.tenantId!;
-  const leaseId = String(req.body?.lease_id || "");
-  const leaseToken = String(req.body?.lease_token || "");
-  if (!leaseId || !leaseToken) {
-    return res.status(400).json({ ok: false, error: "missing_lease" });
-  }
-
-  const command = req.body?.command;
-  if (!isConnectorCommand(command)) {
-    return res.status(400).json({ ok: false, error: "invalid_command" });
-  }
-  const args = validateConnectorArgs(command, req.body?.args);
-  if (!args) {
-    return res.status(400).json({ ok: false, error: "invalid_args" });
-  }
-  const scope = CONNECTOR_COMMANDS[command].scope;
-
-  const breaker = await getConnectorBreaker(tenantId);
-  if (breaker.open) {
-    return res.status(503).json({
-      ok: false,
-      error: "connector_circuit_open",
-      retry_after_seconds: breaker.retry_after_seconds,
-    });
-  }
-
-  const sub = await loadSubscription(tenantId);
-  if (!activeSubscription(sub)) {
-    return res.status(402).json({ ok: false, error: "subscription_inactive" });
-  }
-  if (!planAllowsScope(sub.plan_code, scope)) {
-    return res.status(403).json({ ok: false, error: "scope_not_entitled" });
-  }
-
-  if (!(await checkConnectorRateLimit(tenantId))) {
-    return res.status(429).json({ ok: false, error: "connector_rate_limited" });
-  }
-
-  const lease = await consumeConnectorLease(tenantId, leaseId, leaseToken);
-  if (!lease) {
-    return res.status(403).json({ ok: false, error: "invalid_or_consumed_lease" });
-  }
-  if (!lease.scopes.includes(scope) || !planAllowsScope(lease.plan_code, scope)) {
-    return res.status(403).json({ ok: false, error: "scope_not_entitled" });
-  }
-
-  const jobId = crypto.randomUUID();
-  const resultToken = crypto.randomBytes(32).toString("base64url");
-  const resultExpiresAt = new Date(Date.now() + CONNECTOR_LIMITS.resultTtlSeconds * 1000).toISOString();
-  const registered = await registerResultToken(jobId, {
-    tenant_id: tenantId,
-    lease_id: leaseId,
-    command,
-    token_hash: hashConnectorToken(resultToken),
-    expires_at: resultExpiresAt,
-  });
-  if (!registered) {
-    return res.status(503).json({ ok: false, error: "result_registration_failed" });
-  }
-
-  const payload: ConnectorCommandJob = {
-    job_id: jobId,
-    tenant_id: tenantId,
-    lease_id: leaseId,
-    command,
-    args,
-    scope,
-    result_token: resultToken,
-    timeout_ms: CONNECTOR_LIMITS.commandTimeoutMs,
-    max_output_bytes: CONNECTOR_LIMITS.maxOutputBytes,
-    enqueued_at: new Date().toISOString(),
-  };
-
-  await connectorCommandQueue.add("connector.command", payload, {
-    jobId: `cmd-${jobId}`,
-    attempts: 1,
-    removeOnComplete: 200,
-    removeOnFail: 200,
-  });
-
-  await audit(tenantId, "connector.command.dispatched", "connector_command", jobId, {
-    command,
-    scope,
-    lease_id: leaseId,
-    result_token_hash: hashConnectorToken(resultToken),
-  });
-
-  return res.status(202).json({
-    ok: true,
-    job_id: jobId,
-    result_token: resultToken,
-    queue: "sifi-commands",
-    lease_consumed: true,
-  });
-}));
+connectorRouter.post("/api/connectors/commands", requireIdentity, requireAdmin, (_req,res)=>res.status(403).json({error:"commands_disabled_for_beta"}));
 
 connectorRouter.post("/api/connectors/results", tokenRoute(async (req, res) => {
   const jobId = String(req.body?.job_id || "");
@@ -335,7 +233,7 @@ connectorRouter.post("/api/connectors/results", tokenRoute(async (req, res) => {
   return res.status(202).json({ ok: true, job_id: jobId, queue: "sifi-command-results" });
 }));
 
-connectorRouter.get("/api/connectors/results/:jobId", requireIdentity, asyncRoute(async (req, res) => {
+connectorRouter.get("/api/connectors/results/:jobId", requireIdentity, requireAdmin, asyncRoute(async (req, res) => {
   const jobId = String(req.params.jobId || "");
   const result = await getStoredResult(jobId, req.tenantId!);
   if (!result) {

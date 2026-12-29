@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import type { Request, Response, NextFunction } from "express";
+import type { Request } from "express";
 
 export interface TenantRequest extends Request {
   tenantId?: string;
@@ -10,6 +10,8 @@ export type SessionSource = "bootstrap" | "sso";
 export interface VerifiedSession {
   tenantId: string;
   source: SessionSource;
+  userId: string;
+  sessionId: string;
 }
 
 function getSessionSecret(): string {
@@ -22,11 +24,12 @@ function getSessionSecret(): string {
 
 export function signTenantSession(
   tenantId: string,
+  userId: string, sessionId: string,
   ttlSeconds = 86400,
   source: SessionSource = "bootstrap"
 ): string {
   const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
-  const payload = Buffer.from(JSON.stringify({ tid: tenantId, exp, src: source })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify({ tid: tenantId, uid: userId, sid: sessionId, exp, src: source })).toString("base64url");
   const sig = crypto
     .createHmac("sha256", getSessionSecret())
     .update(payload)
@@ -47,31 +50,27 @@ export function verifyTenantSession(token: string): VerifiedSession | null {
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   try {
     const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as {
-      tid?: string;
+      tid?: string; uid?: string; sid?: string;
       exp?: number;
       src?: string;
     };
-    if (!parsed.tid || typeof parsed.exp !== "number") return null;
-    if (parsed.exp < Math.floor(Date.now() / 1000)) return null;
+    if (!parsed.tid || !parsed.uid || !parsed.sid || typeof parsed.exp !== "number") return null;
+    if (parsed.exp <= Math.floor(Date.now() / 1000)) return null;
     const source = parsed.src === "sso"
       ? "sso"
       : parsed.src === "bootstrap" || parsed.src === undefined
         ? "bootstrap"
         : null;
     if (!source) return null;
-    return { tenantId: parsed.tid, source };
+    return { tenantId: parsed.tid, userId: parsed.uid, sessionId: parsed.sid, source };
   } catch {
     return null;
   }
 }
 
-export function requireTenantSession(req: TenantRequest, res: Response, next: NextFunction) {
-  const auth = req.header("authorization") || "";
-  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  const session = token ? verifyTenantSession(token) : null;
-  if (!session) {
-    return res.status(401).json({ ok: false, error: "invalid_session" });
-  }
-  req.tenantId = session.tenantId;
-  return next();
+export async function issueSession(db: import("pg").PoolClient, tenant: string, user: string) {
+  const sid = crypto.randomUUID();
+  const token = signTenantSession(tenant, user, sid);
+  await db.query("INSERT INTO public.user_sessions(id,tenant_id,user_id) VALUES($1,$2,$3)", [sid,tenant,user]);
+  return token;
 }

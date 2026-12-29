@@ -1,0 +1,46 @@
+services:
+  postgres:
+    image: postgres:18
+    restart: unless-stopped
+    env_file:
+      - ../.env.ec2
+    environment:
+      POSTGRES_DB: sifi
+      POSTGRES_USER: sifi
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sifi -d sifi"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+
+  node-bff:
+    build:
+      context: ..
+      dockerfile: Dockerfile.render
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    env_file:
+      - ../.env.ec2
+    environment:
+      NODE_OPTIONS: "--dns-result-order=ipv4first"
+      PORT: "10000"
+    ports:
+      - "127.0.0.1:10000:10000"
+
+volumes:
+  pgdata:
+  redisdata:

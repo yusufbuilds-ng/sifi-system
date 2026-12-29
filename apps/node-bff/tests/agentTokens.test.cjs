@@ -266,7 +266,7 @@ async function startServer(store, actor = OWNER) {
   app.use(express.json({ limit: "256kb" }));
   app.use((req, _res, next) => {
     req.tenantId = TENANT;
-    req.identity = actor;
+    req.identity = {provider:"dev",...actor};
     next();
   });
   app.use(createAgentRouter({ pool: makeDb(store), identityMiddleware: (_req, _res, next) => next() }));
@@ -325,16 +325,17 @@ test("create/list multi-key enrollment tokens stores only hash and prefix", asyn
   }
 });
 
-test("creator-scoped list/rename/revoke returns 403 on cross-user revoke", async () => {
+test("admin manages keys, members cannot create/list/rename/revoke", async () => {
   const store = createStore();
-  const srv = await startServer(store, MEMBER_A);
+  const srv = await startServer(store, OWNER);
   try {
     const created = await req(srv.base, "/api/agent/enrollment-tokens", { method: "POST", body: { name: "Alice key" } });
     const id = created.body.enrollment_token.id;
     const other = await startServer(store, MEMBER_B);
     try {
       const listedB = await req(other.base, "/api/agent/enrollment-tokens");
-      assert.equal(listedB.body.tokens.length, 0);
+      assert.equal(listedB.status,403);
+      assert.equal((await req(other.base,"/api/agent/enrollment-tokens",{method:"POST",body:{name:"Denied"}})).status,403);
       const revokeB = await req(other.base, `/api/agent/enrollment-tokens/${id}/revoke`, { method: "POST" });
       assert.equal(revokeB.status, 403);
       const renameB = await req(other.base, `/api/agent/enrollment-tokens/${id}`, { method: "PATCH", body: { name: "hijack" } });
@@ -544,7 +545,7 @@ test("expired enrollment key immediately disconnects hosts on next lease check",
   }
 });
 
-test("legacy single-token and one-time enrollment tokens remain supported", async () => {
+test("tenant login tokens cannot enroll hosts; single-use enrollment still works", async () => {
   const store = createStore();
   const srv = await startServer(store, OWNER);
   try {
@@ -577,8 +578,8 @@ test("legacy single-token and one-time enrollment tokens remain supported", asyn
       method: "POST",
       body: { enrollment_token: legacy.raw, host_uid: "legacy-host", hostname: "legacy-01" },
     });
-    assert.equal(first.status, 201);
-    assert.equal(store.legacyTenantTokens[0].last_used_at !== null, true);
+    assert.equal(first.status, 401);
+    assert.equal(store.legacyTenantTokens[0].last_used_at, null);
 
     const second = await req(srv.base, "/api/agent/enroll", {
       method: "POST",

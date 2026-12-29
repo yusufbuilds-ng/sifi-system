@@ -32,6 +32,7 @@ export interface OpaqueTokenRecord {
 
 export interface IssueOpaqueTokenOptions {
   tenantId: string;
+  userId: string;
   scopes?: string[];
   ttlSeconds?: number | null;
   graceSeconds?: number;
@@ -75,8 +76,9 @@ export async function issueOpaqueToken(
     .filter((scope): scope is string => typeof scope === "string" && scope.trim().length > 0)
     .map((scope) => scope.trim().slice(0, 64))
     .slice(0, 32);
-  const ttlSeconds = options.ttlSeconds === undefined ? null : options.ttlSeconds;
-  if (ttlSeconds !== null && (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0)) {
+  if (!options.userId) throw new Error("user_required");
+  const ttlSeconds = options.ttlSeconds ?? 86400;
+  if (ttlSeconds !== null && (!Number.isFinite(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > 86400)) {
     throw new Error("invalid_ttl_seconds");
   }
   const graceSeconds = options.graceSeconds ?? 0;
@@ -96,27 +98,27 @@ export async function issueOpaqueToken(
            COALESCE(expires_at, now() + ($2::text || ' seconds')::interval),
            now() + ($2::text || ' seconds')::interval
          )
-         WHERE tenant_id = $1::uuid AND revoked_at IS NULL`,
-        [options.tenantId, String(Math.trunc(graceSeconds))]
+         WHERE tenant_id = $1::uuid AND user_id=$3 AND revoked_at IS NULL`,
+        [options.tenantId, String(Math.trunc(graceSeconds)),options.userId]
       );
     } else {
       await client.query(
         `UPDATE public.tenant_auth_tokens
          SET revoked_at = now()
-         WHERE tenant_id = $1::uuid AND revoked_at IS NULL`,
-        [options.tenantId]
+         WHERE tenant_id = $1::uuid AND user_id=$2 AND revoked_at IS NULL`,
+        [options.tenantId,options.userId]
       );
     }
     const inserted = await client.query<OpaqueTokenRecord>(
       `INSERT INTO public.tenant_auth_tokens
-         (tenant_id, token_prefix, token_hash, scopes, created_by, expires_at)
+         (tenant_id, token_prefix, token_hash, scopes, created_by, expires_at,user_id)
        VALUES (
          $1::uuid,
          $2,
          $3,
          $4::text[],
          $5,
-         CASE WHEN $6::bigint IS NULL THEN NULL ELSE now() + ($6::bigint * interval '1 second') END
+         CASE WHEN $6::bigint IS NULL THEN NULL ELSE now() + ($6::bigint * interval '1 second') END,$7
        )
        RETURNING id, tenant_id, token_prefix, scopes, created_at, expires_at, revoked_at, last_used_at`,
       [
@@ -125,7 +127,7 @@ export async function issueOpaqueToken(
         generated.hash,
         scopes,
         options.createdBy ?? null,
-        ttlSeconds === null ? null : String(Math.trunc(ttlSeconds)),
+        ttlSeconds === null ? null : String(Math.trunc(ttlSeconds)),options.userId,
       ]
     );
     await client.query("COMMIT");

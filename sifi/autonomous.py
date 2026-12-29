@@ -35,7 +35,7 @@ class AutonomousRunner:
     def close(self) -> None:
         self.store.close()
 
-    def run(self, goal: str, *, confirmed_destructive: bool = False) -> RunReport:
+    def run(self, goal: str, *, confirmed_destructive: bool = False, editor_approved: bool = False, human_override: bool = False) -> RunReport:
         context = self.ragis.ground_prompt(goal, max_chars=min(self.config.budgets.max_context_chars, 6000))
         plan = self.thinking.plan_json(goal, context=context)
         observations: list[dict[str, Any]] = []
@@ -45,13 +45,16 @@ class AutonomousRunner:
             args = step.get("args") if isinstance(step.get("args"), dict) else {}
             destructive = bool(step.get("destructive"))
             # Hard gate: destructive steps never execute without explicit confirmation AND config allowance.
-            if destructive and not (self.config.allow_destructive and confirmed_destructive is True):
+            override = editor_approved is True and human_override is True
+            if destructive and not (self.config.allow_destructive is True and confirmed_destructive is True and override):
                 obs = {
                     "step_id": step.get("id"),
                     "tool": tool_name,
                     "ok": False,
                     "error": "confirmation_required",
-                    "output": {"message": "Destructive step blocked. Explicit confirmation required."},
+                    "status": "approval_required",
+                    "decision": {"details": {"override": override}},
+                    "output": {"escalation": {"human_override_supported": True}, "message": "Destructive step blocked. Explicit confirmation required."},
                 }
                 observations.append(obs)
                 self.store.record_tool_run(tool_name or "unknown", {"args": args, "goal": goal, "confirmed_destructive": bool(confirmed_destructive)}, obs, False)
@@ -62,6 +65,7 @@ class AutonomousRunner:
                 "step_id": step.get("id"),
                 "tool": tool_name,
                 "ok": result.ok,
+                "status": "executed" if result.ok else "failed",
                 "error": result.error,
                 "output": result.output,
             }

@@ -31,6 +31,9 @@ class ToolRegistry:
     def get(self, name: str) -> ToolHandler | None:
         return self.tools.get(name)
 
+    def is_allowed(self, name: str) -> bool:
+        return name in self.tools
+
     def list_specs(self) -> list[dict[str, Any]]:
         return [
             {
@@ -42,12 +45,9 @@ class ToolRegistry:
             for t in self.tools.values()
         ]
 
-    def run(self, name: str, args: dict[str, Any] | None = None, *, confirmed: bool = False) -> ToolResult:
-        tool = self.get(name)
-        if tool is None:
-            return err(name, "tool_not_allowed", "Tool is not allowlisted.")
-        safe_args = args if isinstance(args, dict) else {}
-        return tool.run(safe_args, confirmed=confirmed)
+    def run(self, name: str, args=None, *, confirmed=False) -> ToolResult:
+        # Standalone transports cannot consume server-side approvals.
+        return err(name, "approval_required", "Use the authenticated action bridge.")
 
 
 def build_default_registry(config: Config) -> ToolRegistry:

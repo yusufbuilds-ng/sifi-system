@@ -33,6 +33,10 @@ class HostClient:
             raise HostClientError("missing_host_base_url", "host base URL is required")
         if not self.token or not self.token.strip():
             raise HostClientError("missing_host_token", "host auth token is required")
+        from urllib.parse import urlsplit
+        target = urlsplit(self.base_url)
+        if target.scheme != "https" and not (target.scheme == "http" and target.hostname in {"127.0.0.1", "::1", "localhost"}):
+            raise HostClientError("insecure_host_url", "HTTPS required")
         url = f"{self.base_url}{path}"
         data = None if payload is None else json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=data, method=method)

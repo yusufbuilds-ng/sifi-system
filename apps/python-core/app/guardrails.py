@@ -107,3 +107,9 @@ def prune_tool_output(value: Any, *, depth: int = 0, max_items: int = 20) -> Any
     if isinstance(value, (int, float, bool)) or value is None:
         return value
     return redact_secrets(str(value), limit=500)
+
+
+def external_data(value: Any, limit: int = 1500) -> str:
+    """Serialize external facts for non-system messages only."""
+    import json
+    return redact_secrets(json.dumps(prune_tool_output(value), ensure_ascii=True, default=str), limit=limit)

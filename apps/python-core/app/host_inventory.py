@@ -162,7 +162,8 @@ def host_inventory_context(hosts: list[dict[str, Any]], limit: int = 1800) -> st
     if not summary["hosts"]:
         return "Host inventory: no host enrolled to this tenant. Do not claim any server OS, services, or containers."
     text = f"Host inventory (tenant-scoped, {summary['enrolled_hosts']} enrolled): " + repr(summary["hosts"][:5])
-    return text[:limit]
+    from .guardrails import redact_secrets
+    return redact_secrets(text, limit=limit).replace("[REDACTED]", "<redacted>")
 
 
 _HOST_CONTEXT_RE = re.compile(

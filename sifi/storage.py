@@ -490,6 +490,8 @@ class BrainStore:
         return str(row["answer"])
 
     def cache_put(self, *, cache_key: str, kind: str, question: str, answer: str, ttl_seconds: int, meta: dict[str, Any] | None = None) -> None:
+        from .redact import redact_text, safe_json
+        question, answer = redact_text(question), redact_text(answer)
         ts = _now()
         with self._tx() as cur:
             cur.execute(
@@ -506,7 +508,7 @@ class BrainStore:
                     kind,
                     question,
                     answer,
-                    json.dumps(meta or {}, ensure_ascii=False),
+                    safe_json(meta or {}),
                     json.dumps(hash_embedding(question)),
                     ts + max(10, ttl_seconds),
                     ts,

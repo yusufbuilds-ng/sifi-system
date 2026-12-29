@@ -1,3 +1,4 @@
+import { canAdmin, requireAdmin } from "./rbac.js";
 import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { Pool } from "pg";
@@ -36,6 +37,7 @@ function getPool(): Pool {
 export const workspaceRouter = Router();
 
 workspaceRouter.get("/api/workspace", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
+  if (!canAdmin(req)) return res.json({ok:true, tenant_id:req.tenantId});
   const tenantId = req.tenantId!;
   const client = await getPool().connect();
   try {
@@ -66,7 +68,7 @@ workspaceRouter.get("/api/workspace", requireIdentity, asyncRoute(async (req: Te
   }
 }));
 
-workspaceRouter.get("/api/telemetry/tool-runs", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
+workspaceRouter.get("/api/telemetry/tool-runs", requireIdentity, requireAdmin, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const limitRaw = Number(req.query?.limit ?? 20);
   const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(1, Math.trunc(limitRaw))) : 20;
@@ -92,7 +94,7 @@ workspaceRouter.get("/api/telemetry/tool-runs", requireIdentity, asyncRoute(asyn
   }
 }));
 
-workspaceRouter.get("/api/telemetry/memory", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
+workspaceRouter.get("/api/telemetry/memory", requireIdentity, requireAdmin, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const limitRaw = Number(req.query?.limit ?? 20);
   const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(1, Math.trunc(limitRaw))) : 20;
@@ -118,7 +120,7 @@ workspaceRouter.get("/api/telemetry/memory", requireIdentity, asyncRoute(async (
   }
 }));
 
-workspaceRouter.post("/api/bindings/code", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
+workspaceRouter.post("/api/bindings/code", requireIdentity, requireAdmin, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const channelType = String(req.body?.channel_type || "");
   if (!["telegram", "slack", "discord"].includes(channelType)) {
@@ -172,7 +174,7 @@ workspaceRouter.post("/api/bindings/code", requireIdentity, asyncRoute(async (re
   }
 }));
 
-workspaceRouter.post("/api/bindings/revoke", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
+workspaceRouter.post("/api/bindings/revoke", requireIdentity, requireAdmin, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const channelType = String(req.body?.channel_type || "");
   const client = await getPool().connect();
@@ -193,7 +195,7 @@ workspaceRouter.post("/api/bindings/revoke", requireIdentity, asyncRoute(async (
   }
 }));
 
-workspaceRouter.post("/api/subscription/plan", requireIdentity, asyncRoute(async (req: TenantRequest, res) => {
+workspaceRouter.post("/api/subscription/plan", requireIdentity, requireAdmin, asyncRoute(async (req: TenantRequest, res) => {
   const tenantId = req.tenantId!;
   const planCode = String(req.body?.plan_code || "") as "starter" | "growth" | "scale";
   if (!isPlanCode(planCode)) {

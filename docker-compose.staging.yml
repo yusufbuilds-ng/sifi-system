@@ -1,0 +1,111 @@
+name: sifi-beta-staging
+x-app: &app
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: sifi_stage
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+x-deps: &deps
+  postgres:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: sifi_stage
+      POSTGRES_PASSWORD: ${STAGE_PG_PASSWORD:?staging only}
+      STAGE_NODE_PASSWORD: ${STAGE_NODE_PASSWORD:?staging only}
+      STAGE_CORE_PASSWORD: ${STAGE_CORE_PASSWORD:?staging only}
+    volumes:
+      - stage_data:/var/lib/postgresql
+      - ./migrations:/stage-sql:ro
+      - ./scripts/staging-init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d sifi_stage && psql -U postgres -d sifi_stage -Atc 'SELECT count(*) FROM public.security_events' >/dev/null"]
+      interval: 4s
+      timeout: 3s
+      retries: 30
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server","--maxmemory","256mb","--maxmemory-policy","noeviction"]
+    healthcheck:
+      test: ["CMD","redis-cli","ping"]
+      interval: 4s
+      timeout: 3s
+      retries: 12
+  node-bff:
+    build:
+      context: .
+      dockerfile: Dockerfile.render
+    depends_on: *deps
+    environment:
+      <<: *app
+      PORT: "10000"
+      SIFI_INGRESS_DB_USER: sifi_node
+      SIFI_INGRESS_DB_PASSWORD: ${STAGE_NODE_PASSWORD:?staging only}
+      SESSION_SIGNING_SECRET: ${STAGE_SESSION_SECRET:?staging only}
+      TELEGRAM_DELIVERY_ENABLED: "false"
+      SIFI_ALLOW_DESTRUCTIVE: "false"
+      GROQ_BASE_URL: http://model:8080/v1
+      GROQ_API_KEY: offline-fixture-only
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:10000/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+  # Docker does not publish ports on internal-only bridges. Only this fixed
+  # destination relay joins the edge network. It has no application credentials.
+  loopback:
+    image: node:20-bookworm-slim
+    networks: [default, edge]
+    depends_on:
+      node-bff:
+        condition: service_healthy
+    ports: ["127.0.0.1:19000:10000"]
+    command:
+      - node
+      - -e
+      - |
+        const net = require('node:net');
+        net.createServer(client => {
+          const api = net.connect(10000, 'node-bff');
+          client.on('error', () => api.destroy()).on('close', () => api.destroy());
+          api.on('error', () => client.destroy()).on('close', () => client.destroy());
+          client.pipe(api).pipe(client);
+        }).listen(10000);
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:10000/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+  model:
+    image: python:3.12-slim
+    volumes:
+      - ./scripts/staging-model.py:/fixture.py:ro
+    command: ["python", "-B", "/fixture.py"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health')"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+  python-core:
+    build: ./apps/python-core
+    depends_on: *deps
+    environment:
+      <<: *app
+      SIFI_CORE_DB_USER: sifi_python
+      SIFI_CORE_DB_PASSWORD: ${STAGE_CORE_PASSWORD:?staging only}
+    command: ["uvicorn","app.main:app","--host","0.0.0.0","--port","8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+networks:
+  edge: {}
+  default:
+    internal: true
+volumes:
+  stage_data:

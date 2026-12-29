@@ -136,6 +136,7 @@ def record_tool_run(
     output: dict[str, Any] | None = None,
     job_id: str = "",
     channel_type: str = "",
+    user_id: str | None = None,
 ) -> str | None:
     tid = require_tenant_id(tenant_id)
     if status not in ("pending", "success", "failed", "blocked"):
@@ -162,6 +163,8 @@ def record_tool_run(
                 ),
             )
             run_id = cur.fetchone()[0]
+            cur.execute("INSERT INTO public.security_events(tenant_id,user_id,event,outcome) VALUES(%s,%s,'tool',%s)",
+                        (tid, user_id, {"success":200,"blocked":403,"failed":500}.get(status,202)))
     return str(run_id)
 
 
@@ -193,3 +196,13 @@ class LoopBreaker:
         self._last = signature
         self.steps += 1
         return True
+
+
+def consume_approval(tenant_id, user_id, approval_id, name, args):
+    from .db import valid_uuid
+    if name not in ("recall_memory", "select_playbook") or not valid_uuid(user_id) or not valid_uuid(approval_id):
+        return False
+    with tenant_conn(tenant_id) as conn, conn.cursor() as cur:
+        cur.execute("SELECT public.consume_beta_approval(%s,%s,%s,%s,%s::jsonb)",
+                    (approval_id, tenant_id, user_id, name, json.dumps(args)))
+        return cur.fetchone()[0] is True
