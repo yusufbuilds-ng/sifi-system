@@ -9,7 +9,7 @@ ENV NODE_ENV=production \
     SIFI_ALLOW_PLAINTEXT_HOST=false
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 ca-certificates ufw nftables iptables \
+    && apt-get install -y --no-install-recommends python3 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

@@ -38,18 +38,17 @@ services:
     environment:
       NODE_OPTIONS: "--dns-result-order=ipv4first"
       PORT: "10000"
-      # accessPolicy.ts reads the connected host firewall through ufw first,
-      # then nftables or iptables. It never writes firewall state.
-      # Bridge-mode containers cannot see the host firewall namespace by
-      # default. For owner/admin source gating, expose a read-only firewall
-      # view through a dedicated host adapter or an operator-reviewed runtime
-      # profile. Do not grant NET_ADMIN to application request paths.
-      # Example only, not enabled by default:
-      # network_mode: host
-      # cap_drop: [ALL]
-      # Keep the application unprivileged. If host inspection needs elevated
-      # netlink access, use a separate root-owned read-only adapter instead of
-      # adding NET_ADMIN to node-bff.
+      # Optional operator-provided read-only snapshot. The application never
+      # executes firewall tools and does not need NET_ADMIN or root access.
+      # SIFI_FIREWALL_ALLOWLIST_FILE: /run/sifi/firewall-allowlist.txt
+    # Uncomment one read-only source after the host adapter or UFW export is
+    # provisioned. Do not mount writable firewall state into node-bff.
+    # volumes:
+    #   - /run/sifi/firewall-allowlist.txt:/run/sifi/firewall-allowlist.txt:ro
+    # For native UFW rules instead, set SIFI_FIREWALL_ALLOWLIST_FILE in the
+    # deployment environment and mount the matching file with :ro:
+    #   - /etc/ufw/user.rules:/etc/ufw/user.rules:ro
+    #   - /etc/ufw/user6.rules:/etc/ufw/user6.rules:ro
     ports:
       - "127.0.0.1:10000:10000"
 

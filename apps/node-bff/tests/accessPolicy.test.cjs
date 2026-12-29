@@ -4,9 +4,7 @@ const {
   HostFirewallAllowlist,
   buildAccessPolicy,
   createSourceEnforcer,
-  parseIptablesAllowlist,
-  parseNftablesAllowlist,
-  parseUfwAllowlist,
+  parseFirewallAllowlist,
 } = require("../dist/accessPolicy.js");
 
 function request(remoteAddress, realIp = "") {
@@ -16,42 +14,51 @@ function request(remoteAddress, realIp = "") {
   };
 }
 
-test("UFW allowlist matches IPv4 and IPv6 rules", async () => {
-  const state = parseUfwAllowlist([
-    "Status: active",
-    "To                         Action      From",
-    "22/tcp                     ALLOW IN    192.0.2.0/24",
-    "443/tcp                    ALLOW IN    2001:db8:abcd::/48",
+test("plain-text allowlist matches IPv4, IPv6, and CIDR entries", async () => {
+  const state = parseFirewallAllowlist([
+    "# host firewall snapshot",
+    "192.0.2.0/24",
+    "2001:db8:abcd::/48",
   ].join("\n"));
   assert.ok(state);
+  assert.equal(state.backend, "file");
   const policy = buildAccessPolicy({ read: async () => state });
   assert.equal((await policy(request("192.0.2.42"))).allowed, true);
   assert.equal((await policy(request("2001:db8:abcd::42"))).allowed, true);
   assert.equal((await policy(request("198.51.100.10"))).allowed, false);
 });
 
-test("UFW forwarding trust uses the firewall allowlist, not app IP config", async () => {
-  const state = parseUfwAllowlist("Status: active\n443/tcp ALLOW IN 2001:db8::/32\n");
+test("UFW user.rules and user6.rules entries are parsed and proxy forwarding is bounded", async () => {
+  const state = parseFirewallAllowlist([
+    "# ufw user rules",
+    "-A ufw-user-input -s 192.0.2.0/24 -j ACCEPT",
+    "-A ufw6-user-input -s 2001:db8::/32 -j ACCEPT",
+  ].join("\n"));
   assert.ok(state);
+  assert.equal(state.backend, "ufw");
   const policy = buildAccessPolicy({ read: async () => state }, "10.0.0.2");
   assert.equal((await policy(request("10.0.0.2", "2001:db8::5"))).allowed, true);
+  assert.equal((await policy(request("10.0.0.2", "198.51.100.5"))).allowed, false);
   assert.equal((await policy(request("10.0.0.3", "203.0.113.5"))).allowed, false);
 });
 
-test("nftables and iptables fallbacks parse IPv4 and IPv6 source rules", () => {
-  const nft = parseNftablesAllowlist("ip saddr 192.0.2.0/24 tcp dport 443 accept\nip6 saddr 2001:db8::/32 accept");
-  assert.equal(nft?.backend, "nftables");
-  assert.equal(nft?.addresses.length, 2);
-  const iptables = parseIptablesAllowlist("-A INPUT -s 192.0.2.1/32 -j ACCEPT\n-A INPUT -s 2001:db8::/32 -j ACCEPT");
-  assert.equal(iptables?.backend, "iptables");
-  assert.equal(iptables?.addresses.length, 2);
+test("file reader uses the configured path and caches the snapshot", async () => {
+  const reads = [];
+  const reader = new HostFirewallAllowlist({
+    path: "/run/sifi/firewall-allowlist.txt",
+    readFile: async (path) => { reads.push(path); return "192.0.2.10"; },
+  });
+  assert.equal((await reader.read()).addresses.length, 1);
+  assert.equal((await reader.read()).addresses.length, 1);
+  assert.deepEqual(reads, ["/run/sifi/firewall-allowlist.txt"]);
 });
 
 test("unreadable firewall state is explicit, cached, and logged", async () => {
   const diagnostics = [];
   const reader = new HostFirewallAllowlist({
+    path: "/run/sifi/missing-firewall.txt",
     ttlMs: 1000,
-    run: async () => { const error = new Error("permission denied"); error.code = "EACCES"; throw error; },
+    readFile: async () => { const error = new Error("permission denied"); error.code = "EACCES"; throw error; },
     logger: (event, details) => diagnostics.push({ event, details }),
   });
   assert.equal(await reader.read(), null);
@@ -59,6 +66,7 @@ test("unreadable firewall state is explicit, cached, and logged", async () => {
   assert.equal(diagnostics.length, 1);
   assert.equal(diagnostics[0].event, "firewall_allowlist_unavailable");
   assert.equal(diagnostics[0].details.backend, "host");
+  assert.equal(diagnostics[0].details.reason, "allowlist_file_unreadable");
   assert.match(diagnostics[0].details.error, /permission denied/);
 });
 
