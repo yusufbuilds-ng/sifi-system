@@ -118,6 +118,19 @@ def external_data(value: Any, limit: int = 1500) -> str:
 
 
 def chat_text(value: str) -> str:
-    if re.search(r"[{}]|</?(?:tool_call|function_call)>", value, re.I):
+    if re.search(r"</?(?:tool_call|function_call|tool_use)>|(?:[\"']?(?:action|tool_calls?|function_call|action_input)[\"']?\s*[:=])", value, re.I):
         return "Tool data hidden. No execution confirmed."
     return redact_secrets(value)
+
+
+def looks_like_pasted_code(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text:
+        return False
+    return bool(
+        re.match(r"^```", text)
+        or re.search(r"(?:^|[\n;|])\s*(?:#!|sudo\b|systemctl\b|service\b|docker\b|kubectl\b|psql\b|mysql\b|bash\b|sh\b|python(?:3)?\b|node\b|npm\b|curl\b|wget\b|apt(?:-get)?\b|dnf\b|yum\b|rm\b|cat\b|grep\b|find\b)", text, re.I)
+        or re.search(r"(?:\$\(|&&|\|\||>>?|<<?|\b(?:SELECT|INSERT|UPDATE|DELETE|ALTER|DROP|CREATE)\b\s+.+\b(?:FROM|INTO|TABLE|DATABASE)\b)", text, re.I | re.S)
+    )

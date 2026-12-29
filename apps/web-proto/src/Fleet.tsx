@@ -4,6 +4,7 @@ type Host = {
   hostname:string; os:string; status:string; checked:string|null; last:string|null;
   codes:string[]; uptime:string|null; memory:number|null; disk:number|null;
   load:number|null; failures:number|null; high:number; sampled:string|null;
+  services:{unit:string;state:string}[]; failedUnits:string[]; runningUnits:string[]; heartbeatAge:string; changed:string|null;
 };
 type Run = {tool_name:string; status:string; created_at:string; latency_ms:number|null};
 const labels:Record<string,string> = {
@@ -29,7 +30,7 @@ function issues(host:Host) {
 }
 
 function Meter({value}:{value:number|null}) {
-  if (value===null) return <span className="muted">—</span>;
+  if (typeof value !== "number" || !Number.isFinite(value)) return <span className="muted">—</span>;
   return <div className="meter"><div><i style={{width:value+"%",background:value>=90?"#cc503e":undefined}} /></div>{value}%</div>;
 }
 
@@ -82,13 +83,14 @@ export function Fleet({token,openChat,enroll}:{token:string;openChat:()=>void; e
         <button aria-pressed={!onlyAlerts} onClick={()=>filter(false)}>All {hosts.length}</button>
         <button aria-pressed={onlyAlerts} onClick={()=>filter(true)}>Attention {alerts.length}</button>
       </div></div>
-      <div className="fleet-row captions"><span>Host / system</span><span>Heartbeat</span><span>Memory</span><span>Root disk</span><span>Uptime</span></div>
+      <div className="fleet-row captions"><span>Host / system</span><span>Heartbeat</span><span>CPU load</span><span>Memory</span><span>Root disk</span><span>Uptime</span></div>
       {(onlyAlerts?alerts:hosts).map((h,i)=><div className="fleet-row" key={i}>
         <div><strong>{h.hostname}</strong><small>{h.os||"OS unknown"}</small></div>
         <div><span className={"pill "+h.status}>{h.status}</span><small>{ago(h.last)}</small></div>
+        <div><small className="mobile-label">CPU load</small>{typeof h.load === "number" && Number.isFinite(h.load) ? h.load : <span className="muted">—</span>}</div>
         <div><small className="mobile-label">Memory</small><Meter value={h.memory}/></div>
         <div><small className="mobile-label">Root disk</small><Meter value={h.disk}/></div>
-        <div className="reading"><small className="mobile-label">Uptime</small>{h.uptime||"—"}<small>Probe · {ago(h.sampled)}</small></div>
+        <div className="reading"><small className="mobile-label">Uptime</small>{h.uptime||"—"}<small>Probe · {ago(h.sampled)}</small><small>Services · {h.services?.length ? h.services.filter(s=>["active","running"].includes(s.state)).length+" active" : "unknown"}</small></div>
       </div>)}
       {onlyAlerts&&!alerts.length&&<p className="blank">No hosts need attention.</p>}
     </section>}

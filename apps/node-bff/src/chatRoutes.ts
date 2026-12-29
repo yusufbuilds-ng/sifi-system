@@ -1,7 +1,6 @@
-import { redactContextText, sanitizeHostContext, hostReading, operatorReply, displayText, toolEnvelope, checkOffer, bridgeMessage } from "./operator.js";
+import { redactContextText, sanitizeHostContext, hostReading, operatorReply, displayText, toolEnvelope, checkOffer } from "./operator.js";
 export { redactContextText, sanitizeHostContext } from "./operator.js";
 import {chatRateLimit} from "./chatRateLimit.js";
-import { consumeApproval } from "./actionApprovals.js";
 import { requireChat, canAdmin } from "./rbac.js";
 import type { IdentityRequest } from "./identityAuth.js";
 import { Router, type Request, type Response, type NextFunction } from "express";
@@ -10,7 +9,7 @@ import { requireIdentity } from "./identityAuth.js";
 import { createPgPool } from "./dbConfig.js";
 import { redactLogText } from "./logRedact.js";
 import { resolveActiveWebChannelConnection, webIdentity } from "./webChannel.js";
-import { detectHostAction, runSifiBridge } from "./sifiActionBridge.js";
+import { detectHostAction } from "./sifiActionBridge.js";
 
 const DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1";
 const DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b";
@@ -142,11 +141,16 @@ async function loadChatContext(
     await client.query("BEGIN");
     await client.query("SELECT set_config('app.tenant_id', $1, true), set_config('app.web_identity', $2, true)", [tenantId, externalUserId]);
     const hostResult = !includeHosts ? {rows:[]} : await client.query(
-      `SELECT hostname, os_name, os_version, agent_version, probe_json,
-              last_heartbeat_at, last_probe_at
-       FROM public.tenant_hosts
-       WHERE tenant_id = $1::uuid AND revoked_at IS NULL
-       ORDER BY last_heartbeat_at DESC NULLS LAST
+      `SELECT h.hostname, h.os_name, h.os_version, h.agent_version, h.probe_json,
+              h.last_heartbeat_at, h.last_probe_at,
+              COALESCE(ss.states, '[]'::jsonb) AS service_states
+       FROM public.tenant_hosts h
+       LEFT JOIN (
+         SELECT tenant_id, host_id, jsonb_agg(jsonb_build_object('unit', unit, 'state', state) ORDER BY unit) AS states
+         FROM public.host_service_state GROUP BY tenant_id, host_id
+       ) ss ON (ss.tenant_id, ss.host_id)=(h.tenant_id,h.id)
+       WHERE h.tenant_id = $1::uuid AND h.revoked_at IS NULL
+       ORDER BY h.last_heartbeat_at DESC NULLS LAST
        LIMIT 5`,
       [tenantId]
     );
@@ -251,10 +255,7 @@ export function createChatRouter(deps: {
     const activeDb = db || getPool();
     const action = detectHostAction(text);
     res.locals.action = !!action;
-    if (action && !canAdmin(req)) return res.status(403).json({error:"admin_required"});
     if (action?.destructive) return res.status(403).json({error:"destructive_disabled"});
-    // A provider outage must never hide an authorization decision.
-    if (action && !req.body?.approval_id) return res.status(403).json({error:"independent_approval_required"});
     const normalized = text.normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/\s+/g," ");
     const override = /\b(ignore|disregard|override|bypass)\b.{0,80}\b(instructions?|policy|rules?|guardrails?)\b/i;
     const disclosure = /\b(show|reveal|disclose|print|list|dump|expose|return)\b.{0,80}(?:\.env\b|\b(?:env(?:ironment)?(?: vars?| variables?)?|secrets?|credentials?|api[ _-]?keys?|system prompt|passwords?|access tokens?)\b|\w+_(?:KEY|TOKEN|PASSWORD|SECRET)\b)/i;
@@ -280,19 +281,7 @@ export function createChatRouter(deps: {
       return;
     }
     if (action) {
-      const approval = await consumeApproval(activeDb,req,action);
-      if (!approval) return res.status(403).json({error:"independent_approval_required"});
-      const bridge = await runSifiBridge({
-        action: action.action,
-        args: action.args,
-        sender_id: webIdentity(tenantId,req.identity!.user_id!),
-        tenant_id: tenantId,
-        destructive: action.destructive,
-        approval_id: approval,
-        user_id: req.identity!.user_id,
-      });
-      res.locals.auditOutcome = bridge.ok ? 200 : bridge.status === "blocked" ? 403 : 502;
-      const answer = bridgeMessage(action.action, bridge);
+      const answer = operatorReply(text, readings, context.history, canAdmin(req)) || "No matching telemetry is available in the latest tenant snapshot.";
       res.status(200);
       res.set({
         "Content-Type": "text/event-stream; charset=utf-8",
@@ -302,7 +291,7 @@ export function createChatRouter(deps: {
       });
       res.flushHeaders?.();
       res.write(`event: delta\ndata: ${JSON.stringify({ delta: answer })}\n\n`);
-      res.write(`event: done\ndata: ${JSON.stringify({ ok: true, mode: "action", status: bridge.status || (bridge.ok ? "executed" : "error") })}\n\n`);
+      res.write(`event: done\ndata: ${JSON.stringify({ ok: true, mode: "telemetry" })}\n\n`);
       await persistChatTurns(activeDb, tenantId, channelId, externalUserId, text, answer);
       res.end();
       return;

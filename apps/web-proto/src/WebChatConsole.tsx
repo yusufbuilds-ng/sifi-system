@@ -139,7 +139,7 @@ function renderInline(text: string, depth = 0): ReactNode[] {
 }
 
 function safeMessage(text:string) {
-  if (/[{}]|<\/?(?:tool_call|function_call)>/i.test(text)) return "Tool data hidden. No execution confirmed.";
+  if (/<\/?(?:tool_call|function_call|tool_use)>|(?:["']?(?:action|tool_calls?|function_call|action_input)["']?\s*[:=])/i.test(text)) return "Tool data hidden. No execution confirmed.";
   return text.replace(/\b(?:gsk_|sk-|sifi_(?:tok|enroll|host)_)[\w-]+|Bearer\s+\S+|(?:postgres(?:ql)?|rediss?):\/\/\S+/gi,"[redacted]")
     .replace(/[\w-]{0,80}(?:token|password|secret|api[_-]?key|authorization|cookie)\s*[:=]\s*[^\n,;]+/gi,"[redacted]");
 }

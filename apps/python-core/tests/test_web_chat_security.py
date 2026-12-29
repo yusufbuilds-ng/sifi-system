@@ -10,7 +10,7 @@ sys.modules.setdefault("fastapi", types.SimpleNamespace(FastAPI=object))
 sys.path.insert(0, "/home/semilore/sifi/apps/python-core")
 
 from app.agent import AgentContext  # noqa: E402
-from app.guardrails import TenantIsolationError, redact_secrets, validate_inbound_payload  # noqa: E402
+from app.guardrails import TenantIsolationError, chat_text, looks_like_pasted_code, redact_secrets, validate_inbound_payload  # noqa: E402
 
 TENANT = "2260b103-0000-0000-0000-000000007fdd"
 CHANNEL = "9062b7f1-5462-552c-b382-16e7a02d74aa"
@@ -72,6 +72,13 @@ class WebChatPayloadAndScopingTests(unittest.TestCase):
             "AAH_botToken",
         ):
             self.assertNotIn(forbidden, out)
+
+    def test_pasted_code_is_data_and_tool_json_detection_is_narrow(self):
+        self.assertTrue(looks_like_pasted_code("sudo systemctl status nginx && echo ok"))
+        self.assertTrue(looks_like_pasted_code("SELECT * FROM tenant_hosts"))
+        self.assertFalse(looks_like_pasted_code("is nginx running?"))
+        self.assertEqual(chat_text('{"resources":{"memory_percent":42}}'), '{"resources":{"memory_percent":42}}')
+        self.assertIn("Tool data hidden", chat_text('{"action":"host.status"}'))
 
 
 if __name__ == "__main__":

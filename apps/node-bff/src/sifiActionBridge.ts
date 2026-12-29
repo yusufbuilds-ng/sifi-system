@@ -69,9 +69,18 @@ export async function runSifiBridge(payload: Record<string, unknown>): Promise<B
   });
 }
 
+/** User supplied commands and code are data for the chat model, never actions. */
+export function looksLikePastedCode(text: string): boolean {
+  const value = String(text || "").trim();
+  if (!value) return false;
+  return /^```/.test(value) || /(?:^|[\n;|])\s*(?:#!|sudo\b|systemctl\b|service\b|docker\b|kubectl\b|psql\b|mysql\b|bash\b|sh\b|python(?:3)?\b|node\b|npm\b|curl\b|wget\b|apt(?:-get)?\b|dnf\b|yum\b|rm\b|cat\b|grep\b|find\b)/i.test(value)
+    || /(?:\$\(|&&|\|\||>>?|<<?|\b(?:SELECT|INSERT|UPDATE|DELETE|ALTER|DROP|CREATE)\b\s+.+\b(?:FROM|INTO|TABLE|DATABASE)\b)/is.test(value);
+}
+
 export function detectHostAction(text: string): { action: string; args: Record<string, unknown>; destructive: boolean } | null {
   const t = String(text || "").trim().toLowerCase();
   if (!t) return null;
+  if (looksLikePastedCode(text)) return null;
   // explicit/destructive requests are never auto-executed here; they go through bridge gate as non-allowlisted/destructive.
   const asks = /\b(run|execute|check|show|get|fetch|restart|stop|start|reboot|delete|remove|install|apply|fix|patch|deploy|run command|shell)\b/.test(t);
   // command-like but not safely mappable: return a sentinel so we escalate/block cleanly (no shell).

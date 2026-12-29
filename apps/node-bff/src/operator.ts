@@ -96,7 +96,8 @@ function openFindings(probe: Record<string, unknown>): { openHighCount: number; 
 
 export const checkOffer = "No action ran. Show the latest recorded host status? Reply yes within five minutes.";
 export function toolEnvelope(text: string) {
-  return /[{}]|<\/?(?:tool_call|function_call|tool_use)>|\b(?:tool_calls?|function_call|action_input)\s*[:(]/i.test(text);
+  return /<\/?(?:tool_call|function_call|tool_use)>|(?:["']?(?:action|tool_calls?|function_call|action_input)["']?\s*[:=])/i.test(text)
+    && (/["']?(?:action|tool_calls?|function_call|action_input)["']?\s*[:=]/i.test(text) || /<\/?(?:tool_call|function_call|tool_use)>/i.test(text));
 }
 
 export function displayText(input: unknown) {
@@ -117,6 +118,20 @@ function duration(seconds: number) {
   return [minutes>=1440 ? Math.floor(minutes/1440)+"d" : "", minutes>=60 ? Math.floor(minutes/60)%24+"h" : "", minutes%60+"m"].filter(Boolean).join(" ");
 }
 
+function ageLabel(value: string | null): string {
+  if (!value) return "unknown";
+  const seconds = Math.max(0, Math.round((Date.now() - Date.parse(value)) / 1000));
+  return seconds < 60 ? `${seconds}s ago` : seconds < 3600 ? `${Math.floor(seconds / 60)}m ago` : `${Math.floor(seconds / 3600)}h ago`;
+}
+
+function serviceState(value: unknown): { unit: string; state: string }[] {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 40).map((entry) => {
+    const row = asObject(entry);
+    return { unit: asText(row.unit, 100), state: asText(row.state ?? row.active, 32).toLowerCase() || "unknown" };
+  }).filter((entry) => entry.unit);
+}
+
 export function hostReading(value: unknown) {
   const row = asObject(value);
   const probe = asObject(row.probe_json);
@@ -127,6 +142,11 @@ export function hostReading(value: unknown) {
   const age = last ? (Date.now()-Date.parse(last))/1000 : null;
   const uptime = number(metrics.uptime_seconds ?? probe.uptime_seconds);
   const failed = asObject(probe.systemd).failed_units;
+  const services = serviceState(row.service_states).length ? serviceState(row.service_states) : serviceState(asObject(probe.systemd).allowlisted_units);
+  const failedUnits = services.filter((entry) => ["failed", "exited"].includes(entry.state)).map((entry) => entry.unit);
+  const runningUnits = services.filter((entry) => ["active", "running"].includes(entry.state)).map((entry) => entry.unit);
+  const failedList = Array.isArray(failed) ? failed.map((unit) => asText(unit, 100)).filter(Boolean) : [];
+  const serviceAvailable = asObject(probe.systemd).available === true || services.length > 0;
   return {
     hostname: displayText(asText(row.hostname,100)) || "Unnamed host",
     status: age===null ? "unknown" : age>300 ? "unreachable" : age>120 ? "late" : "online",
@@ -136,7 +156,10 @@ export function hostReading(value: unknown) {
     memory:number(metrics.memory_percent,100), disk:number(metrics.disk_percent,100), load:number(metrics.load_per_cpu),
     os:displayText(asText(os.pretty_name)||[asText(row.os_name),asText(row.os_version)].join(" ").trim()),
     kernel:displayText(asText(os.kernel)), active:displayText(activeUnits(probe)),
-    failures:asObject(probe.systemd).available!==false && Array.isArray(failed) ? failed.length : null, high:openFindings(probe).openHighCount,
+    services, failedUnits: failedUnits.length ? failedUnits : (Array.isArray(failed) ? failed.map((unit) => asText(unit, 100)).filter(Boolean) : []),
+    runningUnits, serviceAvailable,
+    failures:serviceAvailable && (failedList.length > 0 || failedUnits.length > 0) ? (failedUnits.length || failedList.length) : (serviceAvailable ? 0 : null), high:openFindings(probe).openHighCount,
+    heartbeatAge: ageLabel(last),
   };
 }
 
@@ -151,7 +174,7 @@ export function operatorReply(text:string, hosts:ReturnType<typeof hostReading>[
   if (/^(no|cancel)$/.test(q)) return pending ? "Check cancelled." : "No check is pending.";
   if (/^(who|what) are you$/.test(q)) return "I’m SIFI. I report server health and run approved read-only checks.";
   if (/\b(allowlist|whitelist|authorized_keys|nftables)\b/.test(q)) return "Access rules are managed out of band by the owner. I cannot change them.";
-  const intent = yes ? "status" : q.match(/\b(uptime|up time|how long .*been (?:up|running)|kernel|os|operating system|disk|memory|ram|load|heartbeat|host status|server status|failed services|running services)\b/)?.[0];
+  const intent = yes ? "status" : q.match(/\b(uptime|up time|how long .*been (?:up|running)|kernel|os|operating system|disk|memory|ram|cpu|processor|load|heartbeat|host status|server status|failed services|running services|service status|services|systemd|snapshot|probe|telemetry)\b|\b(?:is|are)\s+[a-z][a-z0-9_.@-]*(?:\.service)?\s+(?:running|active|up|status)\b/)?.[0];
   if (!intent || /^(explain|define|what (?:does|is (?:a|an)))\b/.test(q)) return null;
   if (!admin) return "Host readings require administrator access.";
   if (!hosts.length) return "No host has reported yet.";
@@ -160,12 +183,27 @@ export function operatorReply(text:string, hosts:ReturnType<typeof hostReading>[
   const h = named[0] || hosts[0];
   const stale = !h.sampled || Date.now()-Date.parse(h.sampled)>600000 || h.status!=="online";
   const suffix = stale ? " · Last sample "+(h.sampled || "time unknown") : "";
+  const requestedUnit = q.match(/\b([a-z][a-z0-9_.@-]*(?:\.service)?)\b\s+(?:running|active|up|status)|\b(?:is|are)\s+([a-z][a-z0-9_.@-]*(?:\.service)?)\s+(?:running|active|up)/i)?.[1] || q.match(/\b(?:is|are)\s+([a-z][a-z0-9_.@-]*(?:\.service)?)\s+(?:running|active|up)/i)?.[1];
+  if (requestedUnit && /\b(running|active|up|status)\b/.test(q) && (q.includes("service") || q.includes("systemd") || h.services.some((entry) => entry.unit.toLowerCase().includes(requestedUnit.toLowerCase())))) {
+    const wanted = requestedUnit.endsWith(".service") ? requestedUnit : `${requestedUnit}.service`;
+    const state = h.services.find((entry) => entry.unit.toLowerCase() === wanted.toLowerCase() || entry.unit.toLowerCase() === requestedUnit.toLowerCase());
+    return state ? `${state.unit} · ${state.state}` : `${wanted} · not tracked`;
+  }
+  if (/\b(any|which|what|are there)\b.*\bfailed\s+(?:services?|units?)\b|\bfailed\s+(?:services?|units?)\b/.test(q)) {
+    return h.failedUnits.length ? `Failed services · ${h.failedUnits.join(", ")}` : "Failed services · none";
+  }
+  if (/\bwhat changed\b.*\b(?:latest|last)\s+snapshot\b|\bchanges?\b.*\bsnapshot\b/.test(q)) {
+    return `Latest snapshot · ${h.sampled || "not reported"} · ${h.codes.length ? "Alerts: " + h.codes.join(", ") : "No monitor changes recorded"}`;
+  }
+  if (/\b(?:general|overall|full|complete)?\s*(?:server|host)\s+(?:status|health)\b|\bhow is (?:the )?(?:server|host)\b/.test(q)) {
+    return `${h.hostname} · ${h.status} · Uptime ${h.uptime || "unknown"} · CPU ${h.load ?? "unknown"} · Memory ${h.memory === null ? "unknown" : h.memory + "%"} · Root disk ${h.disk === null ? "unknown" : h.disk + "%"} · Heartbeat ${h.heartbeatAge}`;
+  }
   if (intent==="heartbeat" || intent.endsWith("status")) return h.hostname+" · "+h.status+" · Last heartbeat "+(h.last||"not recorded");
-  if (intent==="running services" && h.failures===null) return "Service checks unavailable.";
-  if (intent==="running services") return "Running services · "+h.active+suffix;
+  if (["services", "service status", "systemd", "running services"].includes(intent)) return h.serviceAvailable ? `Services · ${h.services.length ? h.services.map((entry) => `${entry.unit}=${entry.state}`).join(", ") : h.active}` : "Services · unavailable";
   if (intent==="failed services") return "Failed services · "+(h.failures??"unknown")+suffix;
+  if (["snapshot", "probe", "telemetry"].includes(intent)) return `Latest snapshot · ${h.sampled || "not reported"} · CPU ${h.load ?? "unknown"} · Memory ${h.memory === null ? "unknown" : h.memory + "%"} · Root disk ${h.disk === null ? "unknown" : h.disk + "%"}`;
   if (intent==="kernel" || intent==="os" || intent==="operating system") return ((intent==="kernel"?h.kernel:h.os) || "Not reported") + suffix;
-  if (intent==="load") return "Load per CPU · "+(h.load??"unknown")+suffix;
+  if (["load", "cpu", "processor"].includes(intent)) return "Load per CPU · "+(h.load??"unknown")+suffix;
   if (["disk","memory","ram"].includes(intent)) {
     const n = intent==="disk"?h.disk:h.memory;
     return (intent==="disk"?"Root disk":"Memory")+" · "+(n===null?"unknown":n+"% used")+suffix;

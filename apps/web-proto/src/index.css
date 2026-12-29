@@ -57,7 +57,7 @@ button:disabled {cursor:default}
 .switcher {background:var(--canvas);padding:3px;border-radius:9px}
 .switcher button {padding:5px 12px;border-radius:7px;font-size:12px;color:var(--quiet)}
 .switcher button[aria-pressed=true] {background:white;box-shadow:0 1px 3px #162c5426;color:var(--night);font-weight:600}
-.fleet-row {display:grid;grid-template-columns:1.55fr 1fr 1fr 1fr 1.1fr;align-items:center;gap:22px;padding:18px 22px;border-top:1px solid #e8edf5;font-size:14px}
+.fleet-row {display:grid;grid-template-columns:1.55fr 1fr .8fr 1fr 1fr 1.1fr;align-items:center;gap:22px;padding:18px 22px;border-top:1px solid #e8edf5;font-size:14px}
 .fleet-row>div,.run-line strong,.alert-line div {min-width:0;overflow-wrap:anywhere}
 .fleet-row.captions {background:#f7f9fd;font-size:10px;padding-block:10px}
 .fleet small,.check-result small {display:block;margin-top:4px;color:var(--quiet);font:12px/1.5 var(--font-sans)}

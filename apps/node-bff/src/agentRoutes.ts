@@ -80,6 +80,26 @@ function asObject(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
+async function syncHostServiceState(client: Client, tenantId: string, hostId: string, probeJson: Record<string, unknown>) {
+  const systemd = asObject(probeJson.systemd);
+  const units = Array.isArray(systemd.allowlisted_units) ? systemd.allowlisted_units : [];
+  const states = units.map((entry) => {
+    const row = asObject(entry);
+    const unit = asString(row.unit, 128);
+    const state = asString(row.active ?? row.state, 32)?.toLowerCase();
+    return unit && state && ["active", "running", "inactive", "failed", "exited", "unknown"].includes(state) ? {unit, state} : null;
+  }).filter((entry): entry is {unit:string;state:string} => Boolean(entry));
+  await client.query("DELETE FROM public.host_service_state WHERE tenant_id = $1::uuid AND host_id = $2::uuid", [tenantId, hostId]);
+  if (states.length) {
+    await client.query(
+      `INSERT INTO public.host_service_state (tenant_id, host_id, unit, state, observed_at)
+       SELECT $1::uuid, $2::uuid, x.unit, x.state, now()
+       FROM jsonb_to_recordset($3::jsonb) AS x(unit text, state text)`,
+      [tenantId, hostId, JSON.stringify(states)]
+    );
+  }
+}
+
 const enrollAttempts = new Map<string, { count: number; resetAt: number }>();
 
 function getClientIp(req: Request): string {
@@ -626,9 +646,14 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
       await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
       const r = await client.query(
         `SELECT h.hostname, h.os_name, h.os_version, h.probe_json,
-                h.last_heartbeat_at, h.last_probe_at, w.codes, w.checked_at, w.changed_at
+                h.last_heartbeat_at, h.last_probe_at, w.codes, w.checked_at, w.changed_at,
+                COALESCE(ss.states, '[]'::jsonb) AS service_states
          FROM public.tenant_hosts h
          LEFT JOIN public.host_watch w ON (w.tenant_id,w.host_id)=(h.tenant_id,h.id)
+         LEFT JOIN (
+           SELECT tenant_id, host_id, jsonb_agg(jsonb_build_object('unit', unit, 'state', state) ORDER BY unit) AS states
+           FROM public.host_service_state GROUP BY tenant_id, host_id
+         ) ss ON (ss.tenant_id, ss.host_id)=(h.tenant_id,h.id)
          WHERE h.tenant_id = $1::uuid AND h.revoked_at IS NULL
          ORDER BY cardinality(w.codes) DESC NULLS LAST, h.hostname, h.id
          LIMIT $2`,
@@ -782,6 +807,8 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
         );
       }
 
+      await syncHostServiceState(client, tenantId, hostId, probeJson);
+
       await client.query("COMMIT");
       return res.status(201).json({
         ok: true,
@@ -893,6 +920,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
          RETURNING id`,
         [host.hostId, JSON.stringify(probeJson), agentVersion, hostname, osName, osVersion, host.tenantId]
       );
+      await syncHostServiceState(client, host.tenantId, host.hostId, probeJson);
       await client.query("COMMIT");
       if (!r.rows[0]) return res.status(404).json({ ok: false, error: "host_not_found" });
       return res.json({ ok: true, host_id: host.hostId, tenant_id: host.tenantId });

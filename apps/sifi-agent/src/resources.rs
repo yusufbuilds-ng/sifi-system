@@ -40,10 +40,10 @@ fn listener_health(required: &str, tables: &[String]) -> Option<&'static str> {
             _ => return Some("unknown"),
         };
         let found = tables.iter().flat_map(|table| table.lines()).any(|line| {
-            let mut fields = line.split_whitespace();
-            let local = fields.nth(1).and_then(|a| a.rsplit_once(':'))
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let local = fields.get(1).and_then(|a| a.rsplit_once(':'))
                 .and_then(|(_, p)| u16::from_str_radix(p, 16).ok());
-            local == Some(port) && fields.nth(1) == Some("0A")
+            local == Some(port) && fields.get(3).copied() == Some("0A")
         });
         missing |= !found;
     }

@@ -84,3 +84,28 @@ test("policy writes and destructive requests never map to a read check",()=>{
     assert.equal(detectHostAction(q).destructive,true);
   }
 });
+
+test("pasted shell and SQL remain text and never become host actions",()=>{
+  const {detectHostAction,looksLikePastedCode}=require("../dist/sifiActionBridge.js");
+  for (const text of [
+    "```sh\nsystemctl restart nginx\n```",
+    "sudo systemctl status nginx && echo ok",
+    "SELECT * FROM tenant_hosts WHERE tenant_id = 'x'",
+    "curl https://example.invalid && rm -rf /tmp/example",
+  ]) {
+    assert.equal(looksLikePastedCode(text),true);
+    assert.equal(detectHostAction(text),null);
+  }
+});
+
+test("service state and general status answers use the tenant snapshot",()=>{
+  const {operatorReply,hostReading}=require("../dist/operator.js");
+  const host=hostReading({hostname:"edge",last_heartbeat_at:new Date().toISOString(),last_probe_at:new Date().toISOString(),
+    probe_json:{resources:{uptime_seconds:90060,memory_percent:48,disk_percent:61,load_per_cpu:0.22},os:{pretty_name:"Ubuntu 24.04",kernel:"6.8"},systemd:{available:true}},
+    service_states:[{unit:"nginx.service",state:"active"},{unit:"cron.service",state:"inactive"},{unit:"worker.service",state:"failed"}],
+    codes:["service_failed"]});
+  assert.match(operatorReply("is nginx running?",[host],[],true),/nginx\.service · active/);
+  assert.match(operatorReply("any failed services?",[host],[],true),/worker\.service/);
+  assert.match(operatorReply("what is the server status?",[host],[],true),/CPU 0\.22/);
+  assert.match(operatorReply("what changed in the latest snapshot?",[host],[],true),/service_failed/);
+});

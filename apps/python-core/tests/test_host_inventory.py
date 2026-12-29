@@ -123,6 +123,25 @@ class HostInventoryTests(unittest.TestCase):
         docker = host_inventory.answer_host_question("Is docker socket accessible?", [HOST_ROW])
         self.assertIn("present and not accessible", docker)
 
+    def test_named_service_failed_services_and_general_status_are_grounded(self):
+        row = dict(HOST_ROW)
+        row["probe_json"] = {
+            "resources": {"uptime_seconds": 90060, "memory_percent": 48, "disk_percent": 61, "load_per_cpu": 0.22},
+            "os": {"pretty_name": "Ubuntu 24.04", "kernel": "6.8"},
+            "systemd": {
+                "allowlisted_units": [
+                    {"unit": "nginx.service", "active": "active"},
+                    {"unit": "worker.service", "active": "failed"},
+                ],
+                "failed_units": ["worker.service"],
+            },
+            "security": {"posture": "hardened", "findings": []},
+        }
+        self.assertIn("nginx.service · active", host_inventory.answer_host_question("is nginx running?", [row]))
+        self.assertIn("worker.service", host_inventory.answer_host_question("any failed services?", [row]))
+        self.assertIn("Memory 48%", host_inventory.answer_host_question("what is the server status?", [row]))
+        self.assertIn("Latest snapshot", host_inventory.answer_host_question("what changed in the latest snapshot?", [row]))
+
     def test_no_host_enrolled_returns_enroll_hint(self):
         answer = host_inventory.answer_host_question("What OS is the server running?", [])
         self.assertIn("No host is enrolled to this workspace yet", answer)

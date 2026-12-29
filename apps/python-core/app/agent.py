@@ -10,7 +10,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .guardrails import chat_text, external_data, prune_tool_output, redact_secrets, require_tenant_id, validate_inbound_payload
+from .guardrails import chat_text, external_data, looks_like_pasted_code, prune_tool_output, redact_secrets, require_tenant_id, validate_inbound_payload
 from .host_inventory import answer_host_question, host_inventory_context, load_host_inventory
 from .memory import get_profile, recall_memory, save_memory, update_profile
 from .playbooks import record_playbook_run, select_playbook
@@ -261,6 +261,7 @@ def run_agent(payload: dict[str, Any], history: list[dict[str, str]], *, context
     user_text = str(payload.get("text") or "").strip()[:4000]
     if not user_text:
         return AgentResult(text="Please send a message.", tools_used=[], loop_reason="empty_input")
+    pasted_code = looks_like_pasted_code(user_text)
 
     admin = payload.get("verified_role") in ("owner","admin")
     if user_text.lower().strip("!.? ") in {"hi", "hello", "hey", "yes", "ok", "sure"}:
@@ -268,13 +269,13 @@ def run_agent(payload: dict[str, Any], history: list[dict[str, str]], *, context
         answer = "Hi. What would you like to check?" if user_text.lower().strip("!.? ") in {"hi","hello","hey"} else "No check is pending. What should I check?"
         return AgentResult(text=answer, tools_used=[], loop_reason="follow_up")
     hosts = load_host_inventory(ctx.tenant_id) if admin else []
-    grounded = answer_host_question(user_text, hosts) if admin else None
+    grounded = answer_host_question(user_text, hosts) if admin and not pasted_code else None
     if grounded is not None:
         return AgentResult(text=chat_text(grounded)[:4000], tools_used=[], loop_reason="host_inventory_grounded")
 
     registry = load_tenant_registry(ctx.tenant_id) if admin else {}
     allowed = tool_permissions(ctx.tenant_id) if admin else set()
-    candidates = select_tools(user_text, registry, allowed=allowed, limit=3)
+    candidates = [] if pasted_code else select_tools(user_text, registry, allowed=allowed, limit=3)
     profile = get_profile(ctx.tenant_id, user_id=ctx.external_user_id)
     playbooks = select_playbook(ctx.tenant_id, user_text) if admin else []
 

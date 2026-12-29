@@ -20,6 +20,7 @@ function createStore() {
     tokens: [],
     legacyTenantTokens: [],
     hosts: [],
+    serviceStates: [],
     audit: [],
     plan: "pro",
     users: USERS,
@@ -246,6 +247,14 @@ function makeDb(store) {
       }
       return Promise.resolve({ rows: row ? [{ id: row.id }] : [], rowCount: row ? 1 : 0 });
     }
+    if (s.includes("DELETE FROM public.host_service_state")) {
+      store.serviceStates = store.serviceStates.filter((state) => state.host_id !== values[1] || state.tenant_id !== values[0]);
+      return Promise.resolve({ rows: [], rowCount: 0 });
+    }
+    if (s.includes("INSERT INTO public.host_service_state")) {
+      for (const state of JSON.parse(values[2])) store.serviceStates.push({ tenant_id: values[0], host_id: values[1], ...state });
+      return Promise.resolve({ rows: [], rowCount: store.serviceStates.length });
+    }
     if (s.includes("UPDATE public.tenant_hosts") && s.includes("last_heartbeat_at = now()")) {
       const row = store.hosts.find((h) => h.id === values[0] && h.tenant_id === values[3] && !h.revoked_at);
       if (row) row.last_heartbeat_at = new Date().toISOString();
@@ -378,7 +387,7 @@ test("enrollment token exchange binds key lineage; revocation immediately discon
       os_name: "Ubuntu",
       os_version: "24.04",
       agent_version: "0.1.0",
-      probe_json: { os: { id: "ubuntu", version_id: "24.04" }, systemd: { running_units: ["ssh.service"] } },
+      probe_json: { os: { id: "ubuntu", version_id: "24.04" }, systemd: { allowlisted_units: [{ unit: "ssh.service", active: "active" }] } },
     };
     const enrolled = await req(srv.base, "/api/agent/enroll", { method: "POST", body: enrollBody });
     assert.equal(enrolled.status, 201);
@@ -389,6 +398,7 @@ test("enrollment token exchange binds key lineage; revocation immediately discon
     assert.equal(store.hosts[0].enrollment_key_id, tokenId);
     assert.equal(store.tokens[0].enrollment_count, 1);
     assert.ok(store.tokens[0].last_used_at);
+    assert.deepEqual(store.serviceStates.map((state) => state.unit), ["ssh.service"]);
 
     const listed = await req(srv.base, "/api/agent/enrollment-tokens");
     assert.equal(listed.body.tokens[0].connected_hosts, 1);
@@ -402,11 +412,12 @@ test("enrollment token exchange binds key lineage; revocation immediately discon
     const probeBefore = await req(srv.base, "/api/agent/probe", {
       method: "POST",
       bearer: enrolled.body.host_secret,
-      body: { probe_json: { admin_allowlist: ["192.0.2.9"], os: { id: "ubuntu", version_id: "24.04" }, docker: { socket_present: false } } },
+      body: { probe_json: { admin_allowlist: ["192.0.2.9"], os: { id: "ubuntu", version_id: "24.04" }, systemd: { allowlisted_units: [{ unit: "nginx.service", active: "failed" }, { unit: "cron.service", active: "inactive" }] }, docker: { socket_present: false } } },
     });
     assert.equal(probeBefore.status, 200);
     assert.equal(store.hosts[0].probe_json.docker.socket_present, false);
     assert.equal(store.hosts[0].probe_json.admin_allowlist, undefined);
+    assert.deepEqual(store.serviceStates.map((state) => `${state.unit}=${state.state}`), ["nginx.service=failed", "cron.service=inactive"]);
     assert.equal((await req(srv.base,"/api/agent/allowlist",{method:"PUT",bearer:enrolled.body.host_secret,body:{}})).status,404);
 
     const revoked = await req(srv.base, `/api/agent/enrollment-tokens/${tokenId}/revoke`, { method: "POST" });

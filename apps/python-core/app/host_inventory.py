@@ -54,6 +54,14 @@ def _fmt_time(value: Any) -> str:
         return text
 
 
+def _fmt_uptime(value: Any) -> str:
+    if type(value) is not int or value < 0:
+        return "unknown"
+    days, rem = divmod(value, 86400)
+    hours, minutes = rem // 3600, (rem % 3600) // 60
+    return " ".join(part for part in (f"{days}d" if days else "", f"{hours}h" if hours else "", f"{minutes}m" if minutes else "") if part) or "0m"
+
+
 def load_host_inventory(tenant_id: str) -> list[dict[str, Any]]:
     try:
         with tenant_conn(tenant_id) as conn:
@@ -150,6 +158,12 @@ def summarize_host(host: dict[str, Any]) -> dict[str, Any]:
         "last_probe_at": _fmt_time(host.get("last_probe_at")),
         "last_heartbeat_at": _fmt_time(host.get("last_heartbeat_at")),
         "enrolled_at": _fmt_time(host.get("enrolled_at")),
+        "resources": {
+            "uptime_seconds": probe.get("resources", {}).get("uptime_seconds") if isinstance(probe.get("resources"), dict) else None,
+            "memory_percent": probe.get("resources", {}).get("memory_percent") if isinstance(probe.get("resources"), dict) else None,
+            "disk_percent": probe.get("resources", {}).get("disk_percent") if isinstance(probe.get("resources"), dict) else None,
+            "load_per_cpu": probe.get("resources", {}).get("load_per_cpu") if isinstance(probe.get("resources"), dict) else None,
+        },
     }
 
 
@@ -190,7 +204,8 @@ def is_host_question(text: str) -> bool:
     q = _as_text(text, 1000)
     if not q:
         return False
-    return bool(_HOST_CONTEXT_RE.search(q) or re.search(r"\b(uptime|up time|memory usage|disk usage)\b",q,re.I))
+    return bool(_HOST_CONTEXT_RE.search(q) or re.search(r"\b(uptime|up time|memory usage|disk usage|cpu|load)\b",q,re.I)
+                or re.search(r"\b(?:is|are)\s+[a-z][a-z0-9_.@-]*(?:\.service)?\s+(?:running|active|up)|\bfailed\s+(?:services?|units?)\b|\b(?:server|host)\s+(?:status|health)\b|\bsnapshot\b", q, re.I))
 
 
 def answer_host_question(text: str, hosts: list[dict[str, Any]]) -> str | None:
@@ -199,7 +214,33 @@ def answer_host_question(text: str, hosts: list[dict[str, Any]]) -> str | None:
         return None
     if not hosts:
         return ENROLL_HINT
-    if re.search(r"\b(uptime|up time|memory usage|disk usage)\b", q, re.I):
+    items = [summarize_host(h) for h in hosts]
+    primary = items[0]
+    name = primary["hostname"]
+    matching = [h for h in items if h["hostname"].lower() in q.lower()]
+    if len(items) > 1 and matching and len(matching) == 1:
+        primary = matching[0]
+        name = primary["hostname"]
+    if re.search(r"\b(?:is|are)\s+[a-z][a-z0-9_.@-]*(?:\.service)?\s+(?:running|active|up)|\b(?:status|state)\s+of\s+[a-z][a-z0-9_.@-]*(?:\.service)?", q, re.I):
+        unit_match = re.search(r"\b(?:is|are|of)\s+([a-z][a-z0-9_.@-]*(?:\.service)?)", q, re.I)
+        unit = unit_match.group(1).lower() if unit_match else ""
+        wanted = unit if unit.endswith(".service") else unit + ".service"
+        states = {entry.split(":", 1)[0].lower(): entry.split(":", 1)[1] for entry in primary["allowlisted_units"] if ":" in entry}
+        actual = wanted if wanted in states else unit
+        state = states.get(actual)
+        return f"{actual} · {state}" if state else f"{wanted} · not tracked"
+    if re.search(r"\b(?:any|which|what|are there)\b.*\bfailed\s+(?:services?|units?)\b|\bfailed\s+(?:services?|units?)\b", q, re.I):
+        failed = primary["failed_units"]
+        return f"Failed services · {', '.join(failed)}" if failed else "Failed services · none"
+    if re.search(r"\b(?:general|overall|full|complete)?\s*(?:server|host)\s+(?:status|health)\b|\bhow is (?:the )?(?:server|host)\b", q, re.I):
+        resources = primary["resources"]
+        def percent(key: str) -> str:
+            value = resources.get(key)
+            return f"{value}%" if type(value) in (int, float) and 0 <= value <= 100 else "unknown"
+        return f"{name} · Uptime {_fmt_uptime(resources.get('uptime_seconds'))} · CPU {resources.get('load_per_cpu', 'unknown')} · Memory {percent('memory_percent')} · Root disk {percent('disk_percent')} · Last heartbeat {primary['last_heartbeat_at']}"
+    if re.search(r"\bwhat changed\b.*\b(?:latest|last)\s+snapshot\b|\bchanges?\b.*\bsnapshot\b", q, re.I):
+        return f"Latest snapshot · {primary['last_probe_at']} · {len(primary['failed_units'])} failed services · posture {primary['security']['posture']}"
+    if re.search(r"\b(uptime|up time|memory usage|disk usage|cpu|load)\b", q, re.I):
         match = [h for h in hosts if h.get("hostname") and h["hostname"].lower() in q.lower()]
         if len(hosts) > 1 and len(match) != 1:
             return "Which host? " + ", ".join(_as_text(h.get("hostname")) for h in hosts[:5])
@@ -209,6 +250,9 @@ def answer_host_question(text: str, hosts: list[dict[str, Any]]) -> str | None:
             if label+" usage" in q.lower():
                 pct = metrics.get(label+"_percent")
                 return f"{label.title()} · {pct}% used" if type(pct) is int and 0<=pct<=100 else "Usage unavailable."
+        if re.search(r"\b(cpu|load)\b", q, re.I):
+            load = metrics.get("load_per_cpu")
+            return f"Load per CPU · {load}" if type(load) in (int, float) and load >= 0 else "CPU load unavailable."
         seconds = metrics.get("uptime_seconds")
         if type(seconds) is not int or seconds < 0:
             return "Uptime hasn’t been reported yet."

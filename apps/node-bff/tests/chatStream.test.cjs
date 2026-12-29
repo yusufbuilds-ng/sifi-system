@@ -335,36 +335,26 @@ test("split tool envelopes never reach SSE or stored history",async()=>{
   } finally {await srv.close();}
 });
 
-test("action-capable request routes through SIFI bridge and does not call Groq", async () => {
+test("read-only action wording uses tenant telemetry and does not call bridge or Groq", async () => {
   process.env.GROQ_API_KEY = "test-groq-key";
-  const originalSpawn = require("node:child_process").spawn;
   let groqCalled = 0;
   global.fetch = async () => { groqCalled += 1; throw new Error("groq should not be called"); };
-  // mock bridge by stubbing runSifiBridge via env-driven python script is complex; instead inject via router-level module override not available.
-  // Use a fake python that prints JSON.
-  process.env.SIFI_PYTHON_BIN = process.execPath;
-  process.env.SIFI_BRIDGE_SCRIPT = require("node:path").join(process.cwd(), "tests", "fixtures", "fake-bridge-ok.cjs");
   const db = makeDb([enrolledHost()]);
-  process.env.SIFI_BRIDGE_TENANT_ID = TENANT;
-  db.query = async (q, args) => ({rows:[{approved:q.includes("consume_beta_approval") && args[3]==="host.status"}]});
   const srv = await startRouter(db);
   try {
     const res = await nativeFetch(`${srv.base}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: "check host status",approval_id:HOST_ID }),
+      body: JSON.stringify({ text: "check host status" }),
     });
     assert.equal(res.status, 200);
     const body = await res.text();
     const answer = readSseDeltas(body);
-    assert.equal(answer,"Host status · Check completed");
-    assert.match(body, /"mode":"action"/);
+    assert.match(answer,/sifi-prod-01 · online/);
+    assert.match(body, /"mode":"telemetry"/);
     assert.equal(groqCalled, 0);
     assert.equal(db.inserts.length, 1);
   } finally {
-    process.env.SIFI_PYTHON_BIN = "python3";
-    delete process.env.SIFI_BRIDGE_SCRIPT;
-    delete process.env.SIFI_BRIDGE_TENANT_ID;
     await srv.close();
   }
 });

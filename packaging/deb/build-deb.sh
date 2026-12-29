@@ -27,6 +27,7 @@ fi
 ln -sf sifi-agent "$STAGE/usr/local/bin/sifi-aws-agent"
 
 install -m 0644 "$ROOT/packaging/systemd/sifi.service" "$STAGE/lib/systemd/system/sifi.service"
+install -m 0644 "$DEB_DIR/etc/sifi-agent/agent.env.example" "$STAGE/etc/sifi-agent/agent.env.example"
 
 install -m 0644 "$DEB_DIR/DEBIAN/control" "$STAGE/DEBIAN/control"
 install -m 0755 "$DEB_DIR/DEBIAN/postinst" "$STAGE/DEBIAN/postinst"
