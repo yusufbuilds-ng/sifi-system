@@ -220,6 +220,19 @@ async def _enqueue_outbound(payload: dict, source_job_id: str) -> bool:
     return True
 
 
+def telegram_membership(ctx, member):
+    sender = ctx.external_user_id
+    if not re.fullmatch(r"[1-9][0-9]{0,15}", sender) or ctx.external_chat_id != sender:
+        return None
+    with tenant_conn(ctx.tenant_id) as conn, conn.cursor() as cur:
+        cur.execute("SELECT tenant_id,user_id,role FROM public.telegram_actor(%s,%s)",
+                    (ctx.channel_connection_id, int(sender)))
+        row = cur.fetchone()
+        if not row or str(row[0]) != ctx.tenant_id or str(row[1]) != member:
+            return None
+        return row[2] if row[2] in ("owner","admin","member") else None
+
+
 async def handle_inbound(job, token):
     data = getattr(job, "data", {}) or {}
     job_log_id = _job_log_id(job, data)
@@ -230,10 +243,20 @@ async def handle_inbound(job, token):
         logger.warning("Rejected inbound job_id=%s reason=%s", job_log_id, redact_secrets(str(exc))[:200])
         return {"status": "rejected", "reason": "tenant_isolation"}
 
+    data = dict(data)
+    data.pop("verified_user_id", None)
+    data.pop("verified_role", None)
+    if ctx.channel_type == "telegram":
+        role = await asyncio.to_thread(telegram_membership, ctx, data.get("member_id"))
+        if not role:
+            return {"status": "rejected", "reason": "membership"}
+        data.update(verified_role=role, verified_user_id=data["member_id"])
+        ctx = replace(ctx, external_user_id="tg:" + data["member_id"])
+
     logger.info("Processing inbound job id=%s channel=%s tenant=%s", ctx.job_id or job_log_id, ctx.channel_type, ctx.tenant_id)
 
     try:
-        verified_conn_id = await asyncio.to_thread(
+        verified_conn_id = ctx.channel_connection_id if ctx.channel_type == "telegram" else await asyncio.to_thread(
             resolve_active_channel_connection, ctx.tenant_id, ctx.channel_connection_id
         )
     except Exception as exc:
@@ -258,7 +281,7 @@ async def handle_inbound(job, token):
         ctx = replace(ctx, channel_connection_id=verified_conn_id)
         data = {**data, "channel_connection_id": verified_conn_id}
 
-    claim_result = await asyncio.to_thread(claim_binding_from_inbound, ctx, data)
+    claim_result = None if ctx.channel_type == "telegram" else await asyncio.to_thread(claim_binding_from_inbound, ctx, data)
     if claim_result is not None:
         if outbound_queue is not None and claim_result.get("claimed") and claim_result.get("tenant_id") == ctx.tenant_id:
             payload = _make_outbound_payload(ctx, "Channel binding confirmed.")
@@ -326,6 +349,8 @@ async def handle_inbound(job, token):
         raise RuntimeError("Refusing to enqueue legacy stub reply")
 
     out_payload = _make_outbound_payload(ctx, reply_text)
+    if ctx.channel_type == "telegram":
+        out_payload["member_id"] = data["verified_user_id"]
     try:
         await _enqueue_outbound(out_payload, ctx.job_id)
     except Exception as exc:

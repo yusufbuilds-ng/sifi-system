@@ -58,6 +58,32 @@ def make_payload(text="please help"):
     }
 
 
+class TelegramMembershipTests(unittest.TestCase):
+    def test_group_and_invalid_id_rejected_before_db(self):
+        for sender, chat in [("123","-123"),("user","user"),("0","0")]:
+            ctx = AgentContext.from_payload(dict(make_payload(), channel_type="telegram",
+                external_user_id=sender, external_chat_id=chat))
+            with patch.object(core_main, "tenant_conn", side_effect=AssertionError):
+                self.assertIsNone(core_main.telegram_membership(ctx, TENANT))
+
+    def test_revoked_membership_stops_queued_work(self):
+        data = dict(make_payload(), channel_type="telegram", external_user_id="123",
+                    external_chat_id="123", member_id=TENANT, verified_role="owner")
+        with patch.object(core_main,"telegram_membership",return_value=None), \
+             patch.object(core_main,"run_agent",side_effect=AssertionError):
+            result = asyncio.run(core_main.handle_inbound(FakeJob(data),None))
+        self.assertEqual(result, {"status":"rejected","reason":"membership"})
+
+    def test_reassigned_id_does_not_inherit_pending_message(self):
+        ctx = AgentContext.from_payload(dict(make_payload(), channel_type="telegram",
+            external_user_id="123", external_chat_id="123"))
+        with patch.object(core_main,"tenant_conn") as connect:
+            cur = connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+            cur.fetchone.return_value = (TENANT,CHANNEL,"member")
+            self.assertIsNone(core_main.telegram_membership(ctx,TENANT))
+            self.assertEqual(core_main.telegram_membership(ctx,CHANNEL),"member")
+
+
 def make_ctx():
     return AgentContext.from_payload(make_payload())
 

@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import json
 import sys
+import os
+from uuid import UUID
+from .redact import redact_obj
 from typing import Any
 
 from .config import load_config
-from .security import evaluate_action_request, sanitize_untrusted_text
+from .security import evaluate_action_request
 from .tools import build_default_registry
 
 
@@ -15,41 +18,27 @@ def _plain(obj: Any) -> str:
 
 def handle(payload: dict[str, Any]) -> dict[str, Any]:
     config = load_config()
-    action = str(payload.get("action") or "").strip().lower()
-    args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
-    confirmed = bool(payload.get("confirmed_destructive") is False and False)  # never trust ambiguous
-    confirmed = payload.get("confirmed_destructive") is True
-    editor_approved = payload.get("editor_approved") is True
-    human_override = payload.get("human_override") is True
-    sender_id = str(payload.get("sender_id") or "").strip()
-    allowed_senders = {str(x).strip() for x in (config.allowed_sender_ids or set()) if str(x).strip()}
-    if allowed_senders and sender_id not in allowed_senders:
-        return {"ok": False, "status": "blocked", "error": "sender_not_allowlisted", "message": "Sender is not allowlisted for execution."}
+    denied = {"ok": False, "status": "blocked", "error": "authorization_required"}
+    if not isinstance(payload, dict) or payload.get("destructive") is not False:
+        return denied
+    action, args = payload.get("action"), payload.get("args")
+    try:
+        tenant, user, approval = (str(UUID(str(payload.get(k)))) for k in ("tenant_id", "user_id", "approval_id"))
+    except ValueError:
+        return denied
+    sender = f"web:{tenant}:{user}"
+    if (tenant != os.getenv("SIFI_BRIDGE_TENANT_ID") or approval != os.getenv("SIFI_APPROVAL_ID")
+            or sender != payload.get("sender_id") or sender not in config.allowed_sender_ids
+            or action not in ("host.status", "host.services", "host.probe")
+            or action not in config.allowed_tool_names or args != {}):
+        return denied
 
     registry = build_default_registry(config)
-    if not action:
-        return {"ok": False, "status": "blocked", "error": "missing_action", "message": "Missing action."}
-    if not registry.is_allowed(action):
-        return {"ok": False, "status": "blocked", "error": "action_not_allowlisted", "message": f"Action not allowlisted: {action}"}
-
-    # determine destructive from registry spec
-    spec = None
     tool = registry.get(action)
-    if tool is not None:
-        spec = getattr(tool, "spec", None)
-    destructive = bool(getattr(spec, "destructive", False)) or bool(payload.get("destructive"))
-
-    decision = evaluate_action_request(
-        action=action,
-        args=args,
-        destructive=destructive,
-        allow_destructive=bool(config.allow_destructive),
-        confirmed_destructive=confirmed,
-        editor_approved=editor_approved,
-        human_override=human_override,
-        allowlisted=registry.is_allowed(action),
-        source="bridge",
-    )
+    if tool is None:
+        return denied
+    decision = evaluate_action_request(action=action, args=args, destructive=tool.spec.destructive,
+                                       allowlisted=registry.is_allowed(action), source="bridge")
     if decision.action != "allow":
         return {
             "ok": False,
@@ -59,13 +48,13 @@ def handle(payload: dict[str, Any]) -> dict[str, Any]:
             "message": "Execution blocked by security gate." if decision.action == "block" else "Approval/confirmation required before execution.",
         }
 
-    result = registry.run(action, args, confirmed=confirmed)
+    result = tool.run(args, confirmed=False)
     return {
         "ok": bool(result.ok),
         "status": "executed" if result.ok else "error",
         "error": result.error or None,
         "decision": decision.__dict__,
-        "output": result.output,
+        "output": redact_obj(result.output),
         "message": "Action executed." if result.ok else "Action failed.",
     }
 

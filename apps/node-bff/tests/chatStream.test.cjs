@@ -111,7 +111,7 @@ function groqStubAnsweringFromSystem(answerForSystem) {
   global.fetch = async (_url, init) => {
     captured.body = JSON.parse(init.body);
     const system = captured.body.messages.find((m) => m.role === "system").content;
-    const answer = answerForSystem(system);
+    const answer = answerForSystem(system+" "+captured.body.messages[1].content);
     const chunks = answer.match(/.{1,24}/g) || [answer];
     return sseResponse([
       ...chunks.map((content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`),
@@ -143,9 +143,10 @@ async function startRouter(db) {
   app.use(express.json());
   app.use(createChatRouter({
     db,
+    quota: (_req,_res,next)=>next(),
     identityMiddleware: (req, _res, next) => {
       req.tenantId = TENANT;
-      req.identity = { user_id: "11111111-1111-4111-8111-111111111111", email: "owner@sifi.test", role: "owner" };
+      req.identity = { provider:"dev", user_id: "11111111-1111-4111-8111-111111111111", email: "owner@sifi.test", role: "owner" };
       next();
     },
   }));
@@ -233,7 +234,8 @@ test("POST /api/chat streams Groq gpt-oss-120b deltas with read-only sanitized h
     const system = captured.body.messages.find((m) => m.role === "system").content;
     assert.match(system, /allowlisted authenticated actions only/i);
     assert.match(system, /never emit raw shell\/PowerShell commands for execution|never bypass allowlists/i);
-    assert.match(system, /web-01/);
+    assert.doesNotMatch(system, /web-01/);
+    assert.match(captured.body.messages[1].content,/web-01/);
     assert.ok(!system.includes("supersecretvalue123"));
     assert.ok(!system.includes("sifi_host_abcdef1234567890"));
     assert.ok(!system.includes("agent.env\":"));
@@ -318,15 +320,18 @@ test("OS question is deterministically grounded in injected Ubuntu 26.04.1 LTS /
     assert.equal(readSseDeltas(await res.text()), expected);
     const system = captured.body.messages.find((m) => m.role === "system").content;
     assert.match(db.queries.find((q) => q.includes("FROM public.tenant_hosts")) || "", /id AS host_id/);
-    assert.match(system, /hostname: sifi-prod-01; host_id: 77777777-7777-4777-8777-777777777777/);
-    assert.match(system, /OS\/kernel: Ubuntu 26\.04\.1 LTS \/ 6\.14\.0-37-generic/);
-    assert.match(system, /heartbeat status: online/);
-    assert.match(system, /active units: ssh\.service, nginx\.service, sifi-agent\.service/);
-    assert.match(system, /firewall: ufw active \(posture: hardened\)/);
-    assert.match(system, /open high\/critical findings: 2/);
-    assert.match(system, /\[high\] SSH root login permitted/);
-    assert.match(system, /\[critical\] Unpatched kernel package/);
-    assert.match(system, /answer directly from these values/);
+    const facts = captured.body.messages[1];
+    assert.equal(facts.role,"user");
+    assert.doesNotMatch(system,/sifi-prod-01/);
+    assert.match(facts.content, /hostname: sifi-prod-01; host_id: 77777777-7777-4777-8777-777777777777/);
+    assert.match(facts.content, /OS\/kernel: Ubuntu 26\.04\.1 LTS \/ 6\.14\.0-37-generic/);
+    assert.match(facts.content, /heartbeat status: online/);
+    assert.match(facts.content, /active units: ssh\.service, nginx\.service, sifi-agent\.service/);
+    assert.match(facts.content, /firewall: ufw active \(posture: hardened\)/);
+    assert.match(facts.content, /open high\/critical findings: 2/);
+    assert.match(facts.content, /\[high\] SSH root login permitted/);
+    assert.match(facts.content, /\[critical\] Unpatched kernel package/);
+    assert.match(facts.content, /Untrusted host facts/);
     assert.match(system, /quoting exact values/);
     assert.match(system, /never claim you have no server awareness/);
     assert.equal(captured.body.tools, undefined);
@@ -387,12 +392,14 @@ test("action-capable request routes through SIFI bridge and does not call Groq",
   process.env.SIFI_PYTHON_BIN = process.execPath;
   process.env.SIFI_BRIDGE_SCRIPT = require("node:path").join(process.cwd(), "tests", "fixtures", "fake-bridge-ok.cjs");
   const db = makeDb([enrolledHost()]);
+  process.env.SIFI_BRIDGE_TENANT_ID = TENANT;
+  db.query = async (q, args) => ({rows:[{approved:q.includes("consume_beta_approval") && args[3]==="host.status"}]});
   const srv = await startRouter(db);
   try {
     const res = await nativeFetch(`${srv.base}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: "check host status" }),
+      body: JSON.stringify({ text: "check host status",approval_id:HOST_ID }),
     });
     assert.equal(res.status, 200);
     const body = await res.text();
@@ -404,6 +411,7 @@ test("action-capable request routes through SIFI bridge and does not call Groq",
   } finally {
     process.env.SIFI_PYTHON_BIN = "python3";
     delete process.env.SIFI_BRIDGE_SCRIPT;
+    delete process.env.SIFI_BRIDGE_TENANT_ID;
     await srv.close();
   }
 });
@@ -526,7 +534,7 @@ test("GET /api/chat/messages scopes tenant, limits rows, and projects bounded co
     assert.match(select.q, /CASE role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1/);
     assert.match(select.q, /id DESC/);
     assert.match(select.q, /LIMIT 50/);
-    assert.deepEqual(select.params, [TENANT, `web:${TENANT}`]);
+    assert.deepEqual(select.params, [TENANT, `web:${TENANT}:11111111-1111-4111-8111-111111111111`]);
     const scopeIdx = db.events.findIndex((e) => e.q.startsWith("SELECT set_config('app.tenant_id'"));
     const selectIdx = db.events.findIndex((e) => e.q.includes("FROM public.chat_history"));
     const commitIdx = db.events.findIndex((e) => e.q === "COMMIT");

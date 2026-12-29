@@ -41,21 +41,24 @@ class CountingProvider:
 class FastPathBypassTests(unittest.TestCase):
     def test_fast_path_bypasses_provider_and_db_model_work(self):
         db = os.path.join(tempfile.mkdtemp(), "brain.db")
-        cfg = Config(brain_db_path=db, allowed_sender_ids=frozenset({"123"}))
+        cfg = Config(brain_db_path=db, webhook_secret="fixture", allowed_sender_ids=frozenset({"123"}))
         called = {"bot": 0}
 
         def bot_factory():
             called["bot"] += 1
             raise AssertionError("bot should not be constructed on fast path")
 
-        adapter = TelegramWebhookAdapter(bot_factory=bot_factory, router=DeterministicRouter(), config=cfg)
-        res = adapter.handle_webhook({"sender_id": "123", "text": "ping"})
+        adapter = TelegramWebhookAdapter(bot_factory=bot_factory, router=DeterministicRouter(), config=cfg, membership=lambda _: "member")
+        def send(text):
+            return adapter.handle_webhook({"message":{"from":{"id":123},"chat":{"id":123,"type":"private"},"text":text}},
+                                          headers={"x-sifi-webhook-secret":"fixture"})
+        res = send("ping")
         self.assertTrue(res.ok)
         self.assertEqual(res.status, 200)
         self.assertEqual(res.text, "pong")
         self.assertEqual(called["bot"], 0)
         # literal \n stripping / plain text
-        res2 = adapter.handle_webhook({"sender_id": "123", "text": "status"})
+        res2 = send("status")
         self.assertNotIn("\\n", res2.text)
         self.assertNotIn("\n", res2.text)
         self.assertNotIn("**", res2.text)

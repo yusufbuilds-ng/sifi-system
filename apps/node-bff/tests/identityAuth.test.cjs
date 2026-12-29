@@ -15,7 +15,8 @@ const { redactLogText } = require("../dist/logRedact.js");
 const SECRET = "identity-hmac-test-secret-0123456789";
 const TENANT = "2260b103-0000-0000-0000-000000007fdd";
 const TOKEN_ID = "11111111-1111-4111-8111-111111111111";
-const MEMBERSHIP = {
+const USER = crypto.randomUUID();
+const MEMBERSHIP = {user_id:USER,
   tenant_id: TENANT,
   role: "owner",
   email: "owner@sifi.test",
@@ -43,7 +44,7 @@ function makeDb({ tokens = [], memberships = [membershipRow()] } = {}) {
     queries,
     async query(sql, values = []) {
       queries.push({ sql, values });
-      if (sql.includes("resolve_tenant_auth_token")) {
+      if (sql.includes("resolve_beta_token")) {
         const hash = values[0];
         const now = Date.now();
         const row = tokens.find(
@@ -53,11 +54,11 @@ function makeDb({ tokens = [], memberships = [membershipRow()] } = {}) {
             (t.expires_at === null || new Date(t.expires_at).getTime() > now)
         );
         return {
-          rows: row ? [{ token_id: row.id, tenant_id: row.tenant_id, scopes: row.scopes || [] }] : [],
+          rows: row ? [{ ...MEMBERSHIP, token_id: row.id, tenant_id: row.tenant_id, scopes: row.scopes || [] }] : [],
           rowCount: row ? 1 : 0,
         };
       }
-      if (sql.includes("resolve_dev_tenant")) {
+      if (sql.includes("resolve_beta_session")) {
         const row = memberships.find((m) => m.tenant_id === values[0]);
         return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
       }
@@ -123,23 +124,23 @@ test("classifyIdentityToken enforces strictly two formats", () => {
 
 test("valid HMAC <payload>.<sig> token is accepted", async () => {
   const db = makeDb();
-  const token = signHmac({ tid: TENANT, exp: Math.floor(Date.now() / 1000) + 3600, src: "bootstrap" });
+  const token = signHmac({ tid: TENANT, uid: USER, sid: TOKEN_ID, exp: Math.floor(Date.now() / 1000) + 3600, src: "bootstrap" });
   const out = await runMiddleware(createRequireIdentity(db), `Bearer ${token}`);
   assert.equal(out.nextCalled, true);
   assert.equal(out.req.tenantId, TENANT);
   assert.equal(out.req.identity.provider, "dev");
   assert.equal(out.req.identity.role, "owner");
-  assert.equal(out.req.identity.subject, "dev:owner@sifi.test");
+  assert.equal(out.req.identity.subject, "dev:"+USER);
 });
 
 test("tampered or expired HMAC token returns 401 invalid_identity", async () => {
   const db = makeDb();
   const mw = createRequireIdentity(db);
-  const valid = signHmac({ tid: TENANT, exp: Math.floor(Date.now() / 1000) + 3600, src: "bootstrap" });
+  const valid = signHmac({ tid: TENANT, uid: USER, sid: TOKEN_ID, exp: Math.floor(Date.now() / 1000) + 3600, src: "bootstrap" });
   const [payload, sig] = valid.split(".");
   const tamperedSig = `${payload}.${sig.slice(0, -1)}${sig.endsWith("A") ? "B" : "A"}`;
-  const tamperedPayload = `${Buffer.from(JSON.stringify({ tid: TENANT, exp: Math.floor(Date.now() / 1000) + 3600, src: "sso" })).toString("base64url")}.${sig}`;
-  const expired = signHmac({ tid: TENANT, exp: Math.floor(Date.now() / 1000) - 60, src: "bootstrap" });
+  const tamperedPayload = `${Buffer.from(JSON.stringify({ tid: TENANT, uid: USER, sid: TOKEN_ID, exp: Math.floor(Date.now() / 1000) + 3600, src: "sso" })).toString("base64url")}.${sig}`;
+  const expired = signHmac({ tid: TENANT, uid: USER, sid: TOKEN_ID, exp: Math.floor(Date.now() / 1000) - 60, src: "bootstrap" });
 
   for (const token of [tamperedSig, tamperedPayload, expired]) {
     const out = await runMiddleware(mw, `Bearer ${token}`);
@@ -161,7 +162,7 @@ test("valid sifi_tok_* is accepted without mutating or overwriting the row", asy
   assert.equal(out.req.identity.subject, `token:${TOKEN_ID}`);
   assert.deepEqual(out.req.identity.scopes, ["chat:write", "chat:read"]);
 
-  const resolver = db.queries.find((q) => q.sql.includes("resolve_tenant_auth_token"));
+  const resolver = db.queries.find((q) => q.sql.includes("resolve_beta_token"));
   assert.ok(resolver);
   assert.deepEqual(resolver.values, [hash]);
   assert.ok(!JSON.stringify(db.queries).includes(raw));
@@ -273,7 +274,7 @@ test("issueOpaqueToken inserts a new hashed row and revokes old active row", asy
     },
   };
 
-  const issued = await issueOpaqueToken({ tenantId: TENANT, scopes: ["chat:write"] }, db);
+  const issued = await issueOpaqueToken({ userId:USER, tenantId: TENANT, scopes: ["chat:write"] }, db);
   assert.ok(issued.raw.startsWith("sifi_tok_"));
   assert.equal(issued.token.scopes.length, 1);
 
@@ -308,7 +309,7 @@ test("issueOpaqueToken with graceSeconds extends old expiry without overwriting 
     },
   };
 
-  await issueOpaqueToken({ tenantId: TENANT, graceSeconds: 60 }, db);
+  await issueOpaqueToken({ userId:USER, tenantId: TENANT, graceSeconds: 60 }, db);
   const update = queries.find((q) => /^\s*UPDATE\b/i.test(q.sql));
   assert.ok(update);
   assert.ok(update.sql.includes("SET expires_at = LEAST"));
@@ -329,4 +330,16 @@ test("revokeOpaqueToken explicitly sets revoked_at", async () => {
   assert.equal(queries.length, 1);
   assert.ok(queries[0].sql.includes("SET revoked_at = now()"));
   assert.ok(!/^\s*DELETE\b/i.test(queries[0].sql));
+});
+
+test("tenant-only and mismatched membership sessions are denied", async () => {
+  const {resolveToken} = require("../dist/identityAuth.js");
+  process.env.SESSION_SIGNING_SECRET = SECRET;
+  const claims = {tid:TENANT,exp:Math.floor(Date.now()/1000)+60,src:"bootstrap"};
+  const db = {query:async()=>({rows:[MEMBERSHIP]})};
+  assert.equal(await resolveToken(signHmac(claims),db),null);
+  for (const mismatch of [{tid:crypto.randomUUID()},{uid:crypto.randomUUID()}]) {
+    assert.equal(await resolveToken(signHmac({...claims,uid:USER,sid:TOKEN_ID,...mismatch}),db),null);
+  }
+  assert.equal(await resolveToken(signHmac({...claims,uid:USER,sid:TOKEN_ID}),{query:async()=>({rows:[]})}),null);
 });

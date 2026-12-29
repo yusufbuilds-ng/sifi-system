@@ -134,7 +134,7 @@ test("agent router database errors never leak SQLSTATE, schema names, or stack t
     },
     identityMiddleware: (req, _res, next) => {
       req.tenantId = "2260b103-384b-490e-8fec-75a50f797fdd";
-      req.identity = { user_id: "11111111-1111-4111-8111-111111111111", email: "owner@sifi.test", role: "owner" };
+      req.identity = { provider: "dev", user_id: "11111111-1111-4111-8111-111111111111", email: "owner@sifi.test", role: "owner" };
       next();
     },
   });

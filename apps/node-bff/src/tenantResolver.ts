@@ -46,3 +46,10 @@ export async function resolveTelegramConnectionBySecret(
   if (!row) return null;
   return { connectionId: row.connection_id, tenantId: row.tenant_id, isActive: row.is_active };
 }
+
+export async function telegramActor(connectionId:string, sender:unknown, chat:unknown) {
+  if (typeof sender !== "number" || !Number.isSafeInteger(sender) || sender<=0 || chat!==sender) return null;
+  const {rows} = await getPool().query("SELECT * FROM public.telegram_actor($1,$2)",[connectionId,sender]);
+  const actor = rows[0];
+  return actor?.user_id && ["owner","admin","member"].includes(actor.role) ? actor : null;
+}

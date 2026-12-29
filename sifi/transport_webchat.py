@@ -66,10 +66,14 @@ class WebChatAdapter:
         bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
         header_token = str(headers.get("X-Sifi-Token") or headers.get("x-sifi-token") or "").strip()
         provided = bearer or header_token
-        return provided == token
+        import hmac
+        return hmac.compare_digest(provided.encode(), token.encode())
 
     def handle_chat(self, payload: Mapping[str, Any], *, headers: Mapping[str, str] | None = None) -> WebChatResult:
         headers = headers or {}
+        origin = headers.get("Origin") or headers.get("origin")
+        if origin and origin not in self.config.webchat_allowed_origins:
+            return WebChatResult(ok=False, status=403, answer="forbidden", reason="origin")
         if not self._authorized(headers):
             return WebChatResult(ok=False, status=401, answer="unauthorized", reason="invalid_auth")
 

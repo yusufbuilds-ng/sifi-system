@@ -1,25 +1,24 @@
+import { auditLog } from "./auditLog.js";
+import { reserveChat } from "./chatRateLimit.js";
 import dns from "node:dns";
 import net from "node:net";
 dns.setDefaultResultOrder("ipv4first");
 if (typeof net.setDefaultAutoSelectFamily === "function") {
   net.setDefaultAutoSelectFamily(false);
 }
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import express from "express";
-import { Queue } from "bullmq";
-import { getRedisConnectionConfig } from "./redisConfig.js";
 import { redactLogText } from "./logRedact.js";
 import { startOutboundWorker } from "./outboundWorker.js";
-import { claimEventDedup, extractLinkCode, inboundQueue, startInboundWorker } from "./ingressQueue.js";
+import { inboundQueue } from "./ingressQueue.js";
 import { connectSessionRouter } from "./connectSessionRoutes.js";
 import { chatRouter } from "./chatRoutes.js";
 import { connectorRouter } from "./connectorRoutes.js";
 import { slackRouter } from "./slackRoutes.js";
 import { discordRouter } from "./discordRoutes.js";
-import { connectorCommandQueue, connectorResultQueue, startConnectorWorker } from "./connectorQueue.js";
-import { resolveTelegramTenantId } from "./tenantResolver.js";
+import { connectorCommandQueue, connectorResultQueue } from "./connectorQueue.js";
+import { resolveTelegramConnectionBySecret, telegramActor } from "./tenantResolver.js";
 import { workspaceRouter } from "./workspaceRoutes.js";
 import { getAgentRouter, startExpirySweeper } from "./agentRoutes.js";
 import { authRouter } from "./authRoutes.js";
@@ -63,155 +62,48 @@ validateRuntimeEnv();
 const app = express();
 app.disable("x-powered-by");
 app.use(applySecurityHeaders);
+app.use(["/api","/webhooks/telegram"],auditLog);
 app.use("/webhooks/slack", express.raw({ type: "application/json" }));
 app.use("/webhooks/discord", express.raw({ type: "application/json" }));
 app.use("/webhooks/stripe", express.raw({ type: "application/json" }));
 app.use(express.json({ limit: "256kb" }));
 
-const connection = getRedisConnectionConfig();
 
-const inboundWorker = startInboundWorker();
 const outboundWorker = startOutboundWorker();
-const connectorWorker = startConnectorWorker();
-const webhookSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || "").trim();
-
-function verifyTelegramSecret(headerVal: string | undefined): boolean {
-  if (!webhookSecret) return false;
-  if (!headerVal) return false;
-  const a = Buffer.from(headerVal, "utf8");
-  const b = Buffer.from(webhookSecret, "utf8");
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
-}
-
+// Leave pre-beta connector commands untouched until separately reviewed.
 app.get("/health", (_req, res) => {
   res.json({ ok: true });
 });
 
 app.post("/webhooks/telegram", async (req, res) => {
   const headerSecret = req.header("x-telegram-bot-api-secret-token");
-  if (!verifyTelegramSecret(headerSecret)) {
-    return res.status(401).json({ ok: false, error: "unauthorized" });
-  }
-
-  const update = req.body ?? {};
-  if (update.update_id === undefined || update.update_id === null) {
-    return res.status(400).json({ ok: false, error: "missing_update_id" });
-  }
-
-  const updateId = String(update.update_id);
-  const firstSeen = await claimEventDedup("telegram", updateId);
-  if (!firstSeen) {
-    return res.status(200).json({ ok: true, deduped: true, job_id: updateId });
-  }
-
-  const myChatMember = update.my_chat_member;
-  if (myChatMember && myChatMember.chat) {
-    const chat = myChatMember.chat;
-    const chatType = String(chat.type || "");
-    const nextStatus = String(myChatMember.new_chat_member?.status || "");
-    const actorId = String(myChatMember.from?.id || "");
-    const botToken = process.env.TELEGRAM_BOT_TOKEN || "";
-    console.log("[tg:my_chat_member]", JSON.stringify({
-      update_id: update.update_id,
-      chat_id: String(chat.id),
-      chat_type: chatType,
-      has_title: Boolean(chat.title),
-      next_status: nextStatus,
-      actor_id: actorId,
-      has_token: Boolean(botToken),
-    }));
-
-    if (["group", "supergroup"].includes(chatType) && ["member", "administrator"].includes(nextStatus) && actorId && botToken) {
-      let verifiedAdmin = false;
-      let memberStatus = "";
-      try {
-        const url = `https://api.telegram.org/bot${botToken}/getChatMember?chat_id=${encodeURIComponent(String(chat.id))}&user_id=${encodeURIComponent(actorId)}`;
-        const resp = await fetch(url, { signal: AbortSignal.timeout(4000) });
-        if (resp.ok) {
-          const data = (await resp.json()) as { result?: { status?: string } };
-          memberStatus = String(data?.result?.status || "");
-          verifiedAdmin = ["creator", "administrator"].includes(memberStatus);
-        } else {
-          console.warn("[tg:getChatMember] non-ok", resp.status, redactLogText(await resp.text().catch(() => "")).slice(0, 200));
-        }
-      } catch (err) {
-        console.error("[tg:getChatMember] error", redactLogText(err));
-        verifiedAdmin = false;
-      }
-
-      if (verifiedAdmin) {
-        const { createPgPool } = await import("./outboundWorker.js");
-        const pool = createPgPool();
-        try {
-          const r = await pool.query(
-            "SELECT * FROM public.record_connect_session_chat($1, $2, $3, $4, $5, NULL)",
-            ["telegram", String(chat.id), String(chat.title || ""), chatType, actorId]
-          );
-          console.log("[tg:discovery_recorded]", JSON.stringify({ chat_id: String(chat.id), row_count: r.rowCount }));
-        } catch (err) {
-          console.error("[tg:discovery_record_error]", redactLogText(err));
-        } finally {
-          await pool.end().catch(() => {});
-        }
-      } else {
-        console.warn("[tg:not_admin]", JSON.stringify({ chat_id: String(chat.id), actor_id: actorId, member_status: memberStatus, next_status: nextStatus }));
-      }
-      return res.status(200).json({ ok: true, discovery_handled: true, verified_admin: verifiedAdmin });
-    }
-    return res.status(200).json({ ok: true, ignored: true });
-  }
-
-  const msg = update.message ?? {};
-  const text = typeof msg.text === "string" ? msg.text.trim() : "";
-
-  if (!text) {
-    return res.status(200).json({ ok: true, ignored: true });
-  }
-
-    const channelConnectionId =
-      process.env.DEFAULT_CHANNEL_CONNECTION_ID?.trim() ||
-      (() => { throw new Error("Missing DEFAULT_CHANNEL_CONNECTION_ID"); })();
-
-    const resolved = await resolveTelegramTenantId(channelConnectionId);
-    if (!resolved) {
-      return res.status(404).json({ ok: false, error: "unknown_channel_connection" });
-    }
-    if (!resolved.isActive) {
-      return res.status(403).json({ ok: false, error: "inactive_channel_connection" });
-    }
-
-    const jobId = String(update.update_id ?? Date.now());
-    const payload = {
-      job_id: jobId,
-      direction: "inbound",
-      tenant_id: resolved.tenantId,
-      channel_type: "telegram",
-      channel_connection_id: channelConnectionId,
-    external_user_id: String(msg.from?.id ?? "unknown"),
-    external_chat_id: String(msg.chat?.id ?? "unknown"),
-    text,
-    timestamp: new Date().toISOString(),
-  };
-
-  await inboundQueue.add("telegram.message", {
-    ...payload,
-    provider: "telegram",
-    event_id: String(payload.job_id ?? jobId),
-    external_chat_id: String(payload.external_chat_id ?? "unknown"),
-    external_user_id: String(payload.external_user_id ?? "unknown"),
-    text: String(payload.text ?? ""),
-    link_code: extractLinkCode(String(payload.text ?? "")),
-    received_at: String(payload.timestamp ?? new Date().toISOString()),
-  }, {
-    jobId: `tg-${jobId}`,
-    attempts: 3,
-    backoff: { type: "exponential", delay: 1000 },
-    removeOnComplete: 500,
-    removeOnFail: 1000,
-  });
-
-  return res.status(200).json({ queued: true, job_id: payload.job_id });
+  try {
+    if (!headerSecret || headerSecret.length>256) return res.sendStatus(401);
+    const resolved = await resolveTelegramConnectionBySecret(headerSecret);
+    if (!resolved?.isActive) return res.sendStatus(401);
+    const channelConnectionId = resolved.connectionId;
+    const update = req.body ?? {};
+    const msg = update.message;
+    if (!msg || msg.chat?.type !== "private" || msg.from?.is_bot !== false) return res.sendStatus(403);
+    const actor = await telegramActor(channelConnectionId,msg.from.id,msg.chat.id);
+    if (!actor || actor.tenant_id !== resolved.tenantId) return res.sendStatus(403);
+    res.locals.userId = actor.user_id;
+    res.locals.tenantId = actor.tenant_id;
+    const text = typeof msg.text === "string" ? msg.text.trim() : "";
+    if (!Number.isSafeInteger(update.update_id) || !text || text.length>4000) return res.sendStatus(400);
+    if (!await reserveChat(actor.tenant_id,actor.user_id,false)) return res.sendStatus(429);
+    const jobId = `tg-${channelConnectionId}-${update.update_id}`;
+    await inboundQueue.add("telegram.message", {
+      job_id: jobId, member_id: actor.user_id, direction: "inbound",
+      tenant_id: resolved.tenantId, channel_type: "telegram",
+      channel_connection_id: channelConnectionId, external_user_id: String(msg.from.id),
+      external_chat_id: String(msg.chat.id), text, timestamp: new Date().toISOString(),
+    }, {
+      jobId, attempts: 3, backoff: { type: "exponential", delay: 1000 },
+      removeOnComplete: 500, removeOnFail: 1000,
+    });
+    return res.status(200).json({queued:true,job_id:jobId});
+  } catch { return res.sendStatus(503); }
 });
 
 const stopExpirySweeper = startExpirySweeper();
@@ -290,8 +182,6 @@ async function shutdown(signal: string) {
   stopExpirySweeper();
   await Promise.allSettled([
     outboundWorker.close(),
-    inboundWorker?.close() ?? Promise.resolve(),
-    connectorWorker?.close() ?? Promise.resolve(),
     inboundQueue.close(),
     connectorCommandQueue.close(),
     connectorResultQueue.close(),

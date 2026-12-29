@@ -1,7 +1,6 @@
 import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { Pool } from "pg";
-import { signTenantSession } from "./tenantAuth.js";
 import { redisCommand } from "./redisConfig.js";
 import { createPgPool } from "./dbConfig.js";
 
@@ -134,58 +133,7 @@ enterpriseAuthRouter.post("/api/auth/sso/start", async (req, res) => {
   }
 });
 
-enterpriseAuthRouter.post("/api/auth/sso/exchange", async (req, res) => {
-  const state = String(req.body?.state || "");
-  const email = String(req.body?.email || "").trim().toLowerCase();
-  const subjectId = String(req.body?.subject_id || "").trim();
-  if (!state || !email || !subjectId) {
-    return res.status(401).json({ ok: false, error: "authentication_failed" });
-  }
-  if (!(await enforceAuthRateLimit(req, res, email))) return;
-
-  const client = await getPool().connect();
-  try {
-    await client.query("BEGIN");
-    const claimed = await client.query<{ domain: string }>(
-      `UPDATE public.auth_oidc_states
-       SET consumed_at = now()
-       WHERE state_hash = $1
-         AND consumed_at IS NULL
-         AND expires_at > now()
-       RETURNING domain`,
-      [sha256Hex(state)]
-    );
-    const domain = claimed.rows[0]?.domain;
-    if (!domain || !email.endsWith(`@${domain}`)) {
-      await client.query("ROLLBACK");
-      return res.status(401).json({ ok: false, error: "authentication_failed" });
-    }
-
-    const user = await client.query<{ tenant_id: string }>(
-      `SELECT u.tenant_id
-       FROM public.tenant_users u
-       JOIN public.tenant_sso_providers p ON p.tenant_id = u.tenant_id
-       WHERE lower(u.email) = $1 AND lower(p.domain) = $2 AND p.enabled = true
-       LIMIT 1`,
-      [email, domain]
-    );
-    if (!user.rowCount) {
-      await client.query("ROLLBACK");
-      return res.status(401).json({ ok: false, error: "authentication_failed" });
-    }
-
-    await client.query(
-      "UPDATE public.tenant_users SET auth_provider = 'oidc', subject_id = $2, last_login_at = now() WHERE lower(email) = $1",
-      [email, subjectId]
-    );
-    await client.query("COMMIT");
-
-    const tenantId = user.rows[0].tenant_id;
-    return res.json({ ok: true, token: signTenantSession(tenantId, 86400, "sso"), tenant_id: tenantId });
-  } catch {
-    await client.query("ROLLBACK").catch(() => {});
-    return res.status(401).json({ ok: false, error: "authentication_failed" });
-  } finally {
-    client.release();
-  }
+// A browser-supplied subject is not verified proof of identity.
+enterpriseAuthRouter.post("/api/auth/sso/exchange", (_req,res) => {
+  res.status(403).json({error:"sso_disabled_for_beta"});
 });

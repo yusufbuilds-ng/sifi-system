@@ -22,7 +22,8 @@ function makeClient(handler) {
 }
 
 test("webIdentity and webChannelId are deterministic per tenant", () => {
-  assert.equal(webIdentity(TENANT), `web:${TENANT}`);
+  assert.notEqual(webIdentity(TENANT,"a"),webIdentity(TENANT,"b"));
+  assert.throws(()=>webIdentity(TENANT));
   assert.match(webChannelId(TENANT), /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.equal(webChannelId(TENANT), webChannelId(TENANT.toUpperCase()));
 });

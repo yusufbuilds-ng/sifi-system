@@ -1,3 +1,4 @@
+if (process.env.GROQ_API_KEY || process.env.SESSION_SIGNING_SECRET || process.env.DATABASE_URL) process.exit(1);
 let input = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', d => input += d);

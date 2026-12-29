@@ -1,5 +1,5 @@
 import { Router, type NextFunction, type Request, type Response } from "express";
-import { verifyTenantSession, type VerifiedSession, type TenantRequest } from "./tenantAuth.js";
+import { verifyTenantSession, type TenantRequest } from "./tenantAuth.js";
 import { getTokenPool, sha256Hex, OPAQUE_TOKEN_PREFIX, type TokenQueryable } from "./opaqueTokens.js";
 import { redactLogText } from "./logRedact.js";
 
@@ -47,65 +47,26 @@ export function classifyIdentityToken(token: string): "opaque" | "hmac" | "inval
   return "invalid";
 }
 
-async function resolveSessionMembership(
-  db: TokenQueryable,
-  tenantId: string,
-  provider: "dev" | "sso"
-): Promise<IdentityResolution | null> {
-  const result = await db.query<{ tenant_id: string; role: string; email: string }>(
-    "SELECT tenant_id, role, email FROM public.resolve_dev_tenant($1::uuid)",
-    [tenantId]
-  );
-  const row = result.rows[0];
-  if (!row) return null;
-  let userId: string | null = null;
-  try {
-    const u = await db.query<{ user_id: string }>(
-      "SELECT user_id FROM public.resolve_tenant_user_id($1::uuid, $2)",
-      [tenantId, String(row.email)]
-    );
-    userId = u.rows[0]?.user_id ? String(u.rows[0].user_id) : null;
-  } catch {
-    userId = null;
-  }
-  return {
-    tenantId: String(row.tenant_id),
-    role: String(row.role),
-    email: String(row.email),
-    provider,
-    subject: `${provider}:${row.email}`,
-    userId,
-  };
+interface Membership {
+  tenant_id: string; user_id: string; role: string; email: string; token_id?: string; scopes?: string[];
 }
-
-export async function resolveToken(
-  token: string,
-  db: TokenQueryable = getTokenPool()
-): Promise<IdentityResolution | null> {
+export async function resolveToken(token: string, db: TokenQueryable = getTokenPool()): Promise<IdentityResolution | null> {
   const kind = classifyIdentityToken(token);
-  if (kind === "opaque") {
-    const tokenHash = sha256Hex(token);
-    const result = await db.query<{ token_id: string; tenant_id: string; scopes: string[] | null }>(
-      "SELECT token_id, tenant_id, scopes FROM public.resolve_tenant_auth_token($1)",
-      [tokenHash]
-    );
-    const row = result.rows[0];
-    if (!row) return null;
-    const membership = await resolveSessionMembership(db, String(row.tenant_id), "dev");
-    if (!membership) return null;
-    return {
-      ...membership,
-      provider: "opaque",
-      subject: `token:${String(row.token_id)}`,
-      scopes: Array.isArray(row.scopes) ? row.scopes : [],
-    };
-  }
-  if (kind === "hmac") {
-    const session: VerifiedSession | null = verifyTenantSession(token);
-    if (!session || (session.source !== "bootstrap" && session.source !== "sso")) return null;
-    return resolveSessionMembership(db, session.tenantId, session.source === "sso" ? "sso" : "dev");
-  }
-  return null;
+  if (kind === "invalid") return null;
+  const session = kind === "hmac" ? verifyTenantSession(token) : null;
+  if (kind === "hmac" && !session) return null;
+  const result = session
+    ? await db.query<Membership>("SELECT * FROM public.resolve_beta_session($1,$2,$3)",
+        [session.tenantId,session.userId,session.sessionId])
+    : await db.query<Membership>("SELECT * FROM public.resolve_beta_token($1)",[sha256Hex(token)]);
+  const row = result.rows[0];
+  if (!row?.user_id || !row.tenant_id || !["owner","admin","member"].includes(row.role)) return null;
+  if (session && (row.user_id !== session.userId || row.tenant_id !== session.tenantId)) return null;
+  if (!session && !row.token_id) return null;
+  const provider = session ? (session.source === "sso" ? "sso" : "dev") : "opaque";
+  return {tenantId:row.tenant_id, userId:row.user_id, role:row.role, email:row.email, provider,
+    subject:session ? provider+":"+row.user_id : "token:"+row.token_id,
+    scopes:session ? undefined : row.scopes || []};
 }
 
 async function resolveRequest(req: Request, db: TokenQueryable): Promise<IdentityResolution | null> {

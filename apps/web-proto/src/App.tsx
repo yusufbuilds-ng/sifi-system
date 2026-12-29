@@ -79,7 +79,7 @@ export function App() {
   const [view, setView] = useState<AuthView>("signin");
   const [workEmail, setWorkEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [registerPlan, setRegisterPlan] = useState<PlanKey>("starter");
+  const [invite, setInvite] = useState("");
   const [ssoReady, setSsoReady] = useState(false);
   const [ssoState, setSsoState] = useState("");
   const [ssoSubject, setSsoSubject] = useState("");
@@ -375,7 +375,7 @@ export function App() {
       const endpoint = view === "register" ? "/api/auth/register" : "/api/auth/login";
       const payload =
         view === "register"
-          ? { email: workEmail.trim(), password, plan_code: registerPlan }
+          ? { email: workEmail.trim(), password, invite }
           : { email: workEmail.trim(), password };
       let res: Response;
       try {
@@ -716,12 +716,8 @@ export function App() {
                 </label>
                 {view === "register" && (
                   <label className="block">
-                    <span className="mb-1 block text-xs font-medium text-slate-700">Plan</span>
-                    <select value={registerPlan} onChange={(e) => setRegisterPlan(e.target.value as PlanKey)} className="w-full rounded-sm border border-slate-300 bg-white px-3 py-2 text-sm focus:border-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900">
-                      <option value="starter">Starter</option>
-                      <option value="growth">Growth</option>
-                      <option value="scale">Scale</option>
-                    </select>
+                    <span className="mb-1 block text-xs font-medium text-slate-700">Invitation code</span>
+                    <input type="password" autoComplete="off" required value={invite} onChange={e=>setInvite(e.target.value)} />
                   </label>
                 )}
                 <button type="submit" disabled={busy} className="w-full rounded-sm bg-slate-900 py-2.5 text-sm font-medium text-white disabled:opacity-60">{busy ? "Processing..." : view === "register" ? "Create account" : "Sign in"}</button>
@@ -781,6 +777,12 @@ export function App() {
     } finally {
       setBusy(false);
     }
+  }
+  if (identity?.identity?.role === "member") {
+    return <main className="mx-auto max-w-4xl p-6">
+      <button onClick={signOut} disabled={busy}>Sign out</button>
+      <WebChatConsole token={token} onInvalidIdentity={clearAuthState} reportClientError={reportClientError} />
+    </main>;
   }
   const healthOk = verified;
   const viewTitle = tab.charAt(0).toUpperCase() + tab.slice(1);

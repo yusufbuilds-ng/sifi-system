@@ -87,6 +87,7 @@ class Config:
     )
     webhook_secret: str = _env("SIFI_WEBHOOK_SECRET", "")
     webchat_token: str = _env("SIFI_WEBCHAT_TOKEN", "")
+    webchat_allowed_origins: tuple[str, ...] = field(default_factory=lambda: tuple(_env_csv("SIFI_WEBCHAT_ALLOWED_ORIGINS", "")))
     webchat_host: str = _env("SIFI_WEBCHAT_HOST", "127.0.0.1")
     webchat_port: int = _env_int("SIFI_WEBCHAT_PORT", 8080, minimum=1, maximum=65535)
     budgets: Budgets = field(default_factory=Budgets)
