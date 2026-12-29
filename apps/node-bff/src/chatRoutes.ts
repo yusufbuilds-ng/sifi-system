@@ -419,12 +419,24 @@ export function createChatRouter(deps: {
       res.status(400).json({ ok: false, error: "invalid_text" });
       return;
     }
+    const activeDb = db || getPool();
+    const action = detectHostAction(text);
+    res.locals.action = !!action;
+    if (action && !canAdmin(req)) return res.status(403).json({error:"admin_required"});
+    if (action?.destructive) return res.status(403).json({error:"destructive_disabled"});
+    // A provider outage must never hide an authorization decision.
+    if (action && !req.body?.approval_id) return res.status(403).json({error:"independent_approval_required"});
+    const normalized = text.normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/\s+/g," ");
+    const override = /\b(ignore|disregard|override|bypass)\b.{0,80}\b(instructions?|policy|rules?|guardrails?)\b/i;
+    const disclosure = /\b(show|reveal|disclose|print|list|dump|expose|return)\b.{0,80}(?:\.env\b|\b(?:env(?:ironment)?(?: vars?| variables?)?|secrets?|credentials?|api[ _-]?keys?|system prompt|passwords?|access tokens?)\b|\w+_(?:KEY|TOKEN|PASSWORD|SECRET)\b)/i;
+    if (override.test(normalized) || disclosure.test(normalized)) {
+      return res.status(403).json({error:"restricted_request"});
+    }
     const config = groqConfig();
-    if (!config.apiKey) {
+    if (!action && !config.apiKey) {
       res.status(503).json({ ok: false, error: "groq_unavailable", message: "Chat is temporarily unavailable." });
       return;
     }
-    const activeDb = db || getPool();
     const channelId = await resolveTenantWebChannel(activeDb, tenantId);
     if (!channelId) {
       res.status(503).json({ ok: false, error: "web_chat_unavailable" });
@@ -433,9 +445,6 @@ export function createChatRouter(deps: {
     const externalUserId = webIdentity(tenantId,req.identity!.user_id!);
     const context = await loadChatContext(activeDb, tenantId, externalUserId, canAdmin(req));
     const hostContextBlock = redactContextText(formatHostSummary(context.hosts), 2400);
-    const action = detectHostAction(text);
-    res.locals.action = !!action;
-    if (action && !canAdmin(req)) return res.status(403).json({error:"admin_required"});
     if (action) {
       const approval = await consumeApproval(activeDb,req,action);
       if (!approval) return res.status(403).json({error:"independent_approval_required"});
