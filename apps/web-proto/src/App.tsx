@@ -900,6 +900,7 @@ export function App() {
         )}
 
         {tab === "overview" && <Fleet key={token} token={token}
+          role={identity.identity.role} tenantId={identity.tenant_id}
           openChat={()=>setTab("chat")} enroll={()=>setTab("channels")} />}
 
         {tab === "channels" && (

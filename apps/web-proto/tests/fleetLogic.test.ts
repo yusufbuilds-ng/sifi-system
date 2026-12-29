@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { hostCheckFallback, hostLifecycle } from "../src/fleetLogic";
+import { hostArchiveKey, hostCheckFallback, hostLifecycle, visibleFleetHosts } from "../src/fleetLogic";
 
 const now = Date.parse("2026-12-29T12:00:00.000Z");
 
@@ -37,4 +37,12 @@ test("host probe fallback surfaces latest checks when tool activity is empty", (
   assert.equal(checks[0].tool_name, "newer host probe");
   assert.equal(checks[0].status, "late");
   assert.match(checks[1].detail, /Online/);
+});
+
+test("archived hosts stay auditable behind the Archived / Stale filter", () => {
+  const active = { hostname: "edge-1", status: "online", last: "2026-12-29T11:59:00.000Z", checked: null, sampled: null };
+  const stale = { hostname: "retired-edge", status: "unreachable", last: "2026-12-27T10:00:00.000Z", checked: null, sampled: null };
+  const archived = new Set([hostArchiveKey(stale)]);
+  assert.deepEqual(visibleFleetHosts([active, stale], archived, false).map((host) => host.hostname), ["edge-1"]);
+  assert.deepEqual(visibleFleetHosts([active, stale], archived, true).map((host) => host.hostname), ["retired-edge"]);
 });

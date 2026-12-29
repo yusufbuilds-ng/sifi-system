@@ -57,6 +57,14 @@ export function isActiveOutage(host: FleetHost, now = Date.now()): boolean {
   return hostLifecycle(host, now).key === "outage";
 }
 
+export function hostArchiveKey(host: FleetHost): string {
+  return host.hostname.trim().toLowerCase();
+}
+
+export function visibleFleetHosts<T extends FleetHost>(hosts: T[], archived: ReadonlySet<string>, showArchived: boolean): T[] {
+  return hosts.filter((host) => archived.has(hostArchiveKey(host)) === showArchived);
+}
+
 export type HostCheck = {
   tool_name: string;
   status: string;

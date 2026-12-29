@@ -25,7 +25,7 @@ button:disabled {cursor:default}
 .workspace {background:var(--canvas);font-family:var(--font-sans);color:var(--night)}
 .workspace .rail {background:var(--night);color:white;border:none;width:214px;padding:12px 0}
 .workspace .workarea {margin-left:214px}
-.wordmark,.wordmark span,.band,.fleet-head,.switcher,.shortcuts,.meter,.run-line,.alert-line {display:flex;align-items:center}
+.wordmark,.wordmark span,.band,.fleet-head,.fleet-actions,.switcher,.shortcuts,.meter,.run-line,.alert-line {display:flex;align-items:center}
 .wordmark {font:700 28px var(--font-display);letter-spacing:-1.3px;gap:12px}
 .wordmark span {gap:3px;transform:skewX(-16deg)}
 .wordmark i {width:6px;height:16px;background:#8acbff;border-radius:2px}
@@ -44,6 +44,7 @@ button:disabled {cursor:default}
 .fleet {display:grid;gap:22px;min-width:0}
 .fleet-head,.band {justify-content:space-between;gap:12px}
 .fleet-head {flex-wrap:wrap}
+.fleet-actions {gap:10px;flex-wrap:wrap;justify-content:flex-end}
 .fleet-head h1 {font:600 clamp(25px,3vw,36px)/1.2 var(--font-display);letter-spacing:-1.3px;margin:6px 0}
 .fleet-head p,.blank {font-size:14px;color:var(--quiet)}
 .eyebrow,.captions,.muted,.check-result strong,.mobile-label {font:600 11px var(--font-mono);letter-spacing:.07em;color:var(--quiet);text-transform:uppercase}
@@ -57,6 +58,11 @@ button:disabled {cursor:default}
 .switcher {background:var(--canvas);padding:3px;border-radius:9px}
 .switcher button {padding:5px 12px;border-radius:7px;font-size:12px;color:var(--quiet)}
 .switcher button[aria-pressed=true] {background:white;box-shadow:0 1px 3px #162c5426;color:var(--night);font-weight:600}
+.fleet-action,.fleet-archive {border:1px solid var(--line);border-radius:8px;color:var(--water);font-size:12px;font-weight:600;background:white}
+.fleet-action {padding:9px 12px}
+.fleet-action[aria-pressed=true] {background:#edf4ff;border-color:#b8d2ff}
+.fleet-archive {display:block;margin-top:8px;padding:5px 8px}
+.fleet-action:hover,.fleet-archive:hover {background:#edf4ff}
 .fleet-row {display:grid;grid-template-columns:1.55fr 1fr .8fr 1fr 1fr 1.1fr;align-items:center;gap:22px;padding:18px 22px;border-top:1px solid #e8edf5;font-size:14px}
 .fleet-row>div,.run-line>div,.run-line strong,.alert-line div {min-width:0;overflow-wrap:anywhere}
 .fleet-row.captions {background:#f7f9fd;font-size:10px;padding-block:10px}

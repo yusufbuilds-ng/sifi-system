@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { hostCheckFallback, hostLifecycle, isActiveOutage, isStaleHost } from "./fleetLogic";
+import { hostArchiveKey, hostCheckFallback, hostLifecycle, isActiveOutage, isStaleHost, visibleFleetHosts } from "./fleetLogic";
 
 type Host = {
   hostname:string; os:string; status:string; checked:string|null; last:string|null;
@@ -42,12 +42,48 @@ function Meter({value}:{value:number|null}) {
   return <div className="meter"><div><i style={{width:value+"%",background:value>=90?"#cc503e":undefined}} /></div>{value}%</div>;
 }
 
-export function Fleet({token,openChat,enroll}:{token:string;openChat:()=>void; enroll:()=>void}) {
+export function Fleet({token,openChat,enroll,role,tenantId}:{token:string;openChat:()=>void; enroll:()=>void; role:string; tenantId:string}) {
   const [hosts,setHosts]=useState<Host[]|null>(null);
   const [runs,setRuns]=useState<Run[]|null>(null);
   const [failed,setFailed]=useState(false);
   const [onlyAlerts,filter]=useState(false);
+  const [showArchived,setShowArchived]=useState(false);
+  const archiveStorageKey = `sifi:archived-fleet-hosts:${tenantId}`;
+  const [archivedHosts,setArchivedHosts]=useState<Set<string>>(()=>{
+    if (typeof window === "undefined") return new Set();
+    try {
+      const saved = JSON.parse(window.localStorage.getItem(archiveStorageKey) || "[]");
+      return new Set(Array.isArray(saved) ? saved.filter((value): value is string => typeof value === "string") : []);
+    } catch { return new Set(); }
+  });
   const [refresh,update]=useState(0);
+  const canArchive = role === "owner";
+  useEffect(()=>{
+    try {
+      const saved = JSON.parse(window.localStorage.getItem(archiveStorageKey) || "[]");
+      setArchivedHosts(new Set(Array.isArray(saved) ? saved.filter((value): value is string => typeof value === "string") : []));
+    } catch { setArchivedHosts(new Set()); }
+  },[archiveStorageKey]);
+  function archiveHost(host:Host) {
+    if (!canArchive || !isStaleHost(host) || !window.confirm(`Hide ${host.hostname} from the default Fleet view? It will remain under Archived / Stale.`)) return;
+    const key = hostArchiveKey(host);
+    setArchivedHosts((current)=>{
+      const next = new Set(current); next.add(key);
+      try { window.localStorage.setItem(archiveStorageKey, JSON.stringify([...next])); } catch { /* local preference only */ }
+      return next;
+    });
+    setShowArchived(false);
+  }
+  function restoreHost(host:Host) {
+    if (!canArchive) return;
+    const key = hostArchiveKey(host);
+    if (archivedHosts.size <= 1) setShowArchived(false);
+    setArchivedHosts((current)=>{
+      const next = new Set(current); next.delete(key);
+      try { window.localStorage.setItem(archiveStorageKey, JSON.stringify([...next])); } catch { /* local preference only */ }
+      return next;
+    });
+  }
   useEffect(()=>{
     const controller = new AbortController();
     let timer:number;
@@ -77,27 +113,32 @@ export function Fleet({token,openChat,enroll}:{token:string;openChat:()=>void; e
     return ()=>{controller.abort();clearTimeout(timer);document.removeEventListener("visibilitychange",visible);};
   },[token,refresh]);
   if (!hosts) return <section className="fleet blank" role="status">{failed?"Host readings unavailable.":"Loading host readings…"} {failed&&<button onClick={()=>update(v=>v+1)}>Retry</button>}</section>;
-  const alerts = hosts.filter(h=>issues(h).length);
-  const stale = hosts.filter(h=>isStaleHost(h)).length;
-  const outages = hosts.filter(h=>isActiveOutage(h)).length;
-  const online = hosts.filter(h=>h.status==="online").length;
-  const recentChecks:Run[] = [...(runs || []), ...hostCheckFallback(hosts)].sort(
+  const archivedCount = hosts.filter(h=>archivedHosts.has(hostArchiveKey(h))).length;
+  const visibleHosts = visibleFleetHosts(hosts, archivedHosts, showArchived);
+  const alerts = visibleHosts.filter(h=>issues(h).length);
+  const stale = visibleHosts.filter(h=>isStaleHost(h)).length;
+  const outages = visibleHosts.filter(h=>isActiveOutage(h)).length;
+  const online = visibleHosts.filter(h=>h.status==="online").length;
+  const recentChecks:Run[] = [...(runs || []), ...hostCheckFallback(visibleHosts)].sort(
     (a,b) => Date.parse(b.created_at) - Date.parse(a.created_at),
   ).slice(0,6);
   return <div className="fleet">
     <div className="fleet-head"><div><div className="eyebrow">Host monitor</div>
-      <h1>{!hosts.length?"Connect your first server":alerts.length ? alerts.length===1?"One host needs attention":alerts.length+" hosts need attention":"All hosts reporting"}</h1>
-      <p>{hosts.length ? online+" of "+hosts.length+" online · "+outages+" active outage"+(outages===1?"":"s")+" · "+stale+" stale / decommissioned · Refreshes every 30s":"Enroll a server to start tracking heartbeats, resource usage and security findings."}</p></div>
-      <button className="accent" onClick={hosts.length?openChat:enroll}>{hosts.length?"Ask Sifi":"Enroll server"} <span aria-hidden>↗</span></button>
+      <h1>{!hosts.length?"Connect your first server":!visibleHosts.length?(showArchived?"No archived hosts":"All hosts archived"):alerts.length ? alerts.length===1?"One host needs attention":alerts.length+" hosts need attention":"All hosts reporting"}</h1>
+      <p>{visibleHosts.length ? online+" of "+visibleHosts.length+" online · "+outages+" active outage"+(outages===1?"":"s")+" · "+stale+" stale / decommissioned · Refreshes every 30s":hosts.length?archivedCount+" archived / stale host"+(archivedCount===1?"":"s")+" hidden from the default view":"Enroll a server to start tracking heartbeats, resource usage and security findings."}</p></div>
+      <div className="fleet-actions">
+        {canArchive&&archivedCount>0&&<button className="fleet-action" aria-pressed={showArchived} onClick={()=>setShowArchived(v=>!v)}>{showArchived?"Hide archived":"Archived / Stale"} · {archivedCount}</button>}
+        <button className="accent" onClick={visibleHosts.length?openChat:enroll}>{visibleHosts.length?"Ask Sifi":"Enroll server"} <span aria-hidden>↗</span></button>
+      </div>
     </div>
-    {!!hosts.length && <section className="panel">
+    {!!visibleHosts.length && <section className="panel">
       <div className="band"><h2>Fleet</h2><div className="switcher">
-        <button aria-pressed={!onlyAlerts} onClick={()=>filter(false)}>All {hosts.length}</button>
+        <button aria-pressed={!onlyAlerts} onClick={()=>filter(false)}>All {visibleHosts.length}</button>
         <button aria-pressed={onlyAlerts} onClick={()=>filter(true)}>Attention {alerts.length}</button>
       </div></div>
       <div className="fleet-row captions"><span>Host / system</span><span>Heartbeat</span><span>CPU load</span><span>Memory</span><span>Root disk</span><span>Uptime</span></div>
-      {(onlyAlerts?alerts:hosts).map((h,i)=><div className="fleet-row" key={i}>
-        <div><strong>{h.hostname}</strong><small>{h.os||"OS unknown"}</small></div>
+      {(onlyAlerts?alerts:visibleHosts).map((h,i)=><div className="fleet-row" key={i}>
+        <div><strong>{h.hostname}</strong><small>{h.os||"OS unknown"}</small>{canArchive&&isStaleHost(h)&&!showArchived&&<button className="fleet-archive" onClick={()=>archiveHost(h)}>Archive stale host</button>}{canArchive&&isStaleHost(h)&&showArchived&&<button className="fleet-archive" onClick={()=>restoreHost(h)}>Restore to Fleet</button>}</div>
         <div>{(() => { const lifecycle=hostLifecycle(h); return <><span className={"pill "+lifecycle.key}>{lifecycle.label}</span><small>{lifecycle.detail}</small></>; })()}</div>
         <div><small className="mobile-label">CPU load</small>{typeof h.load === "number" && Number.isFinite(h.load) ? h.load : <span className="muted">—</span>}</div>
         <div><small className="mobile-label">Memory</small><Meter value={h.memory}/></div>
