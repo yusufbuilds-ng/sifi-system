@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { hostCheckFallback, hostLifecycle, isActiveOutage, isStaleHost } from "./fleetLogic";
 
 type Host = {
   hostname:string; os:string; status:string; checked:string|null; last:string|null;
@@ -6,26 +7,33 @@ type Host = {
   load:number|null; failures:number|null; high:number; sampled:string|null;
   services:{unit:string;state:string}[]; failedUnits:string[]; runningUnits:string[]; heartbeatAge:string; changed:string|null;
 };
-type Run = {tool_name:string; status:string; created_at:string; latency_ms:number|null};
+type Run = {tool_name:string; status:string; created_at:string; latency_ms?:number|null; detail?:string};
 const labels:Record<string,string> = {
   listener_missing:"Required listener down", listener_unknown:"Listener check unavailable",
   memory:"High memory", disk:"Root disk nearly full", load:"High CPU load",
   late:"Heartbeat late", unreachable:"Heartbeat lost", services_unknown:"Service checks unavailable", service_failed:"Failed service",
   probe_stale:"Probe stale", posture:"High-risk finding", firewall:"Firewall inactive",
-  unknown:"Awaiting heartbeat", delayed:"Monitor delayed", starting:"Awaiting evaluation"
+  unknown:"Awaiting heartbeat", delayed:"Monitor delayed", starting:"Awaiting evaluation",
+  stale:"Stale / decommissioned", outage:"Active outage"
 };
 
 function ago(value:string|null) {
   if (!value) return "No sample";
   const seconds = Math.max(0,Math.round((Date.now()-Date.parse(value))/1000));
-  return seconds<60 ? seconds+"s ago" : seconds<3600 ? Math.floor(seconds/60)+"m ago" : Math.floor(seconds/3600)+"h ago";
+  if (seconds<60) return seconds+"s ago";
+  if (seconds<3600) return Math.floor(seconds/60)+"m ago";
+  if (seconds<86400) return Math.floor(seconds/3600)+"h ago";
+  const days = Math.floor(seconds/86400);
+  const hours = Math.floor((seconds%86400)/3600);
+  return hours ? `${days}d ${hours}h ago` : `${days}d ago`;
 }
 
 function issues(host:Host) {
   const codes = new Set(host.codes);
   if (!host.checked) codes.add("starting");
   else if (Date.now()-Date.parse(host.checked)>120000) codes.add("delayed");
-  if (host.status !== "online") codes.add(host.status);
+  const lifecycle = hostLifecycle(host);
+  if (lifecycle.key !== "online") codes.add(lifecycle.key);
   return [...codes];
 }
 
@@ -70,12 +78,16 @@ export function Fleet({token,openChat,enroll}:{token:string;openChat:()=>void; e
   },[token,refresh]);
   if (!hosts) return <section className="fleet blank" role="status">{failed?"Host readings unavailable.":"Loading host readings…"} {failed&&<button onClick={()=>update(v=>v+1)}>Retry</button>}</section>;
   const alerts = hosts.filter(h=>issues(h).length);
-  const down = hosts.filter(h=>h.status==="unreachable").length;
+  const stale = hosts.filter(h=>isStaleHost(h)).length;
+  const outages = hosts.filter(h=>isActiveOutage(h)).length;
   const online = hosts.filter(h=>h.status==="online").length;
+  const recentChecks:Run[] = [...(runs || []), ...hostCheckFallback(hosts)].sort(
+    (a,b) => Date.parse(b.created_at) - Date.parse(a.created_at),
+  ).slice(0,6);
   return <div className="fleet">
     <div className="fleet-head"><div><div className="eyebrow">Host monitor</div>
       <h1>{!hosts.length?"Connect your first server":alerts.length ? alerts.length===1?"One host needs attention":alerts.length+" hosts need attention":"All hosts reporting"}</h1>
-      <p>{hosts.length ? online+" of "+hosts.length+" online · "+down+" unreachable · Refreshes every 30s":"Enroll a server to start tracking heartbeats, resource usage and security findings."}</p></div>
+      <p>{hosts.length ? online+" of "+hosts.length+" online · "+outages+" active outage"+(outages===1?"":"s")+" · "+stale+" stale / decommissioned · Refreshes every 30s":"Enroll a server to start tracking heartbeats, resource usage and security findings."}</p></div>
       <button className="accent" onClick={hosts.length?openChat:enroll}>{hosts.length?"Ask Sifi":"Enroll server"} <span aria-hidden>↗</span></button>
     </div>
     {!!hosts.length && <section className="panel">
@@ -86,7 +98,7 @@ export function Fleet({token,openChat,enroll}:{token:string;openChat:()=>void; e
       <div className="fleet-row captions"><span>Host / system</span><span>Heartbeat</span><span>CPU load</span><span>Memory</span><span>Root disk</span><span>Uptime</span></div>
       {(onlyAlerts?alerts:hosts).map((h,i)=><div className="fleet-row" key={i}>
         <div><strong>{h.hostname}</strong><small>{h.os||"OS unknown"}</small></div>
-        <div><span className={"pill "+h.status}>{h.status}</span><small>{ago(h.last)}</small></div>
+        <div>{(() => { const lifecycle=hostLifecycle(h); return <><span className={"pill "+lifecycle.key}>{lifecycle.label}</span><small>{lifecycle.detail}</small></>; })()}</div>
         <div><small className="mobile-label">CPU load</small>{typeof h.load === "number" && Number.isFinite(h.load) ? h.load : <span className="muted">—</span>}</div>
         <div><small className="mobile-label">Memory</small><Meter value={h.memory}/></div>
         <div><small className="mobile-label">Root disk</small><Meter value={h.disk}/></div>
@@ -96,14 +108,14 @@ export function Fleet({token,openChat,enroll}:{token:string;openChat:()=>void; e
     </section>}
     <div className="fleet-bottom"><section className="panel"><div className="band"><h2>Open alerts</h2><span className="muted">By host</span></div>
       {!alerts.length&&<p className="blank">{hosts.length?"No active alerts.":"Waiting for the first heartbeat."}</p>}
-      {alerts.map((h,i)=><article key={i} className="alert-line"><i className={h.status==="unreachable"?"urgent":""}/><div>
+      {alerts.map((h,i)=><article key={i} className="alert-line"><i className={hostLifecycle(h).key==="outage"?"urgent":""}/><div>
         <strong>{h.hostname}</strong><small>{issues(h).map(c=>labels[c]||c).join(" · ")}</small></div>
-        <span>{ago(h.checked)}</span></article>)}
+        <span>Last seen {ago(h.last)} · Checked {ago(h.checked)}</span></article>)}
     </section>
-    <section className="panel"><div className="band"><h2>Recent checks</h2><span className="muted">Tool activity</span></div>
-      {!runs?.length&&<p className="blank">{runs?"No checks recorded yet.":"Check history unavailable."}</p>}
-      {runs?.map((r,i)=><article className="run-line" key={i}><strong>{r.tool_name.replace(/[._]/g," ")}</strong>
-        <span className={"pill "+r.status}>{r.status}</span><span>{ago(r.created_at)}</span></article>)}
+    <section className="panel"><div className="band"><h2>Recent checks</h2><span className="muted">Probes + tool activity</span></div>
+      {!recentChecks.length&&<p className="blank">No probe or tool checks recorded yet.</p>}
+      {recentChecks.map((r,i)=><article className="run-line" key={i}><div><strong>{r.tool_name.replace(/[._]/g," ")}</strong>{r.detail&&<small>{r.detail}</small>}</div>
+        <span className={"pill "+r.status}>{labels[r.status]||r.status}</span><span>{ago(r.created_at)}</span></article>)}
     </section></div>
   </div>;
 }
