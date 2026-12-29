@@ -1,4 +1,4 @@
-import {enforceSource} from "./accessPolicy.js";
+import {enforceSource, type SourceEnforcer} from "./accessPolicy.js";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { verifyTenantSession, type TenantRequest } from "./tenantAuth.js";
 import { getTokenPool, sha256Hex, OPAQUE_TOKEN_PREFIX, type TokenQueryable } from "./opaqueTokens.js";
@@ -79,10 +79,10 @@ async function resolveRequest(req: Request, db: TokenQueryable): Promise<Identit
   return resolved;
 }
 
-export function createRequireIdentity(db: TokenQueryable = getTokenPool()) {
+export function createRequireIdentity(db: TokenQueryable = getTokenPool(), sourceGuard: SourceEnforcer = enforceSource) {
   return function requireIdentity(req: Request, res: Response, next: NextFunction): void {
     void resolveRequest(req, db)
-      .then((resolved) => {
+      .then(async (resolved) => {
         if (!resolved) {
           return res.status(401).json({ ok: false, error: "invalid_identity" });
         }
@@ -96,7 +96,7 @@ export function createRequireIdentity(db: TokenQueryable = getTokenPool()) {
           ...(resolved.userId ? { user_id: resolved.userId } : {}),
           ...(resolved.scopes ? { scopes: resolved.scopes } : {}),
         };
-        if (!enforceSource(req,res,resolved.role)) return;
+        if (!(await sourceGuard(req,res,resolved.role))) return;
         return next();
       })
       .catch((err: unknown) => {

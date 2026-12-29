@@ -1,4 +1,3 @@
-process.env.SIFI_ADMIN_IPS = "127.0.0.1";
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
@@ -14,6 +13,8 @@ const {
 const { redactLogText } = require("../dist/logRedact.js");
 
 const SECRET = "identity-hmac-test-secret-0123456789";
+const testSourceGuard = async () => true;
+const testRequireIdentity = (db) => createRequireIdentity(db, testSourceGuard);
 const TENANT = "2260b103-0000-0000-0000-000000007fdd";
 const TOKEN_ID = "11111111-1111-4111-8111-111111111111";
 const USER = crypto.randomUUID();
@@ -127,7 +128,7 @@ test("classifyIdentityToken enforces strictly two formats", () => {
 test("valid HMAC <payload>.<sig> token is accepted", async () => {
   const db = makeDb();
   const token = signHmac({ tid: TENANT, uid: USER, sid: TOKEN_ID, exp: Math.floor(Date.now() / 1000) + 3600, src: "bootstrap" });
-  const out = await runMiddleware(createRequireIdentity(db), `Bearer ${token}`);
+  const out = await runMiddleware(testRequireIdentity(db), `Bearer ${token}`);
   assert.equal(out.nextCalled, true);
   assert.equal(out.req.tenantId, TENANT);
   assert.equal(out.req.identity.provider, "dev");
@@ -137,7 +138,7 @@ test("valid HMAC <payload>.<sig> token is accepted", async () => {
 
 test("tampered or expired HMAC token returns 401 invalid_identity", async () => {
   const db = makeDb();
-  const mw = createRequireIdentity(db);
+  const mw = testRequireIdentity(db);
   const valid = signHmac({ tid: TENANT, uid: USER, sid: TOKEN_ID, exp: Math.floor(Date.now() / 1000) + 3600, src: "bootstrap" });
   const [payload, sig] = valid.split(".");
   const tamperedSig = `${payload}.${sig.slice(0, -1)}${sig.endsWith("A") ? "B" : "A"}`;
@@ -157,7 +158,7 @@ test("valid sifi_tok_* is accepted without mutating or overwriting the row", asy
   const raw = rawOpaqueToken();
   const hash = sha256Hex(raw);
   const db = makeDb({ tokens: [activeOpaqueRow(raw)] });
-  const out = await runMiddleware(createRequireIdentity(db), `Bearer ${raw}`);
+  const out = await runMiddleware(testRequireIdentity(db), `Bearer ${raw}`);
   assert.equal(out.nextCalled, true);
   assert.equal(out.req.tenantId, TENANT);
   assert.equal(out.req.identity.provider, "opaque");
@@ -181,7 +182,7 @@ test("revoked, expired, or unknown sifi_tok_* returns 401 invalid_identity", asy
       activeOpaqueRow(expiredRaw, { expires_at: new Date(Date.now() - 1000).toISOString() }),
     ],
   });
-  const mw = createRequireIdentity(db);
+  const mw = testRequireIdentity(db);
 
   for (const token of [revokedRaw, expiredRaw, unknownRaw]) {
     const out = await runMiddleware(mw, `Bearer ${token}`);
@@ -193,7 +194,7 @@ test("revoked, expired, or unknown sifi_tok_* returns 401 invalid_identity", asy
 
 test("malformed or unknown token formats return 401 invalid_identity without DB lookup", async () => {
   const db = makeDb();
-  const mw = createRequireIdentity(db);
+  const mw = testRequireIdentity(db);
   for (const header of [
     "",
     "Bearer ",
@@ -227,7 +228,7 @@ test("identity middleware never logs raw tokens, hashes, or secrets", async () =
   const original = console.error;
   console.error = (...args) => errors.push(args.join(" "));
   try {
-    const out = await runMiddleware(createRequireIdentity(db), `Bearer ${raw}`);
+    const out = await runMiddleware(testRequireIdentity(db), `Bearer ${raw}`);
     assert.equal(out.status, 503);
     assert.deepEqual(out.body, { ok: false, error: "identity_unavailable" });
   } finally {
@@ -240,6 +241,26 @@ test("identity middleware never logs raw tokens, hashes, or secrets", async () =
   assert.ok(!output.includes(SECRET));
   assert.ok(output.includes("[REDACTED]"));
   assert.ok(redactLogText(raw).includes("[REDACTED_TOKEN]"));
+});
+
+test("identity auth applies the source guard to owners while members retain access", async () => {
+  const ownerDb = makeDb();
+  const ownerToken = signHmac({ tid: TENANT, uid: USER, sid: TOKEN_ID, exp: Math.floor(Date.now() / 1000) + 3600, src: "bootstrap" });
+  const ownerGuard = async (_req, res, role) => {
+    if (role === "owner") {
+      res.status(403).json({ error: "admin_network_required" });
+      return false;
+    }
+    return true;
+  };
+  const denied = await runMiddleware(createRequireIdentity(ownerDb, ownerGuard), `Bearer ${ownerToken}`);
+  assert.equal(denied.status, 403);
+  assert.deepEqual(denied.body, { error: "admin_network_required" });
+
+  const memberDb = makeDb({ memberships: [{ ...membershipRow(), role: "member" }] });
+  const allowed = await runMiddleware(createRequireIdentity(memberDb, ownerGuard), `Bearer ${ownerToken}`);
+  assert.equal(allowed.nextCalled, true);
+  assert.equal(allowed.req.identity.role, "member");
 });
 
 test("issueOpaqueToken inserts a new hashed row and revokes old active row", async () => {

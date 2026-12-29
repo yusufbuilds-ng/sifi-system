@@ -98,7 +98,7 @@ authRouter.post("/api/auth/login", async (req, res) => {
     res.locals.tenantId = row.tenant_id;
     res.locals.userId = row.id;
     if (!role.rows[0]?.role) return res.sendStatus(401);
-    if (!enforceSource(req,res,role.rows[0].role)) return;
+    if (!(await enforceSource(req,res,role.rows[0].role))) return;
     const token = await issueSession(client,row.tenant_id,row.id);
     res.locals.tenantId = row.tenant_id; res.locals.userId = row.id;
     return res.json({ ok: true, token, tenant_id: row.tenant_id });

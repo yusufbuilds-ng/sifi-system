@@ -38,6 +38,18 @@ services:
     environment:
       NODE_OPTIONS: "--dns-result-order=ipv4first"
       PORT: "10000"
+      # accessPolicy.ts reads the connected host firewall through ufw first,
+      # then nftables or iptables. It never writes firewall state.
+      # Bridge-mode containers cannot see the host firewall namespace by
+      # default. For owner/admin source gating, expose a read-only firewall
+      # view through a dedicated host adapter or an operator-reviewed runtime
+      # profile. Do not grant NET_ADMIN to application request paths.
+      # Example only, not enabled by default:
+      # network_mode: host
+      # cap_drop: [ALL]
+      # Keep the application unprivileged. If host inspection needs elevated
+      # netlink access, use a separate root-owned read-only adapter instead of
+      # adding NET_ADMIN to node-bff.
     ports:
       - "127.0.0.1:10000:10000"
 
