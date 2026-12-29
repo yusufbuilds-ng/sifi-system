@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+mod resources;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_ENV_PATH: &str = "/etc/sifi-agent/agent.env";
@@ -131,6 +131,7 @@ struct LegacyCredentials {
 struct ProbeReport {
     schema_version: u32,
     collected_at_unix: u64,
+    resources: resources::Resources,
     host_uid: String,
     hostname: String,
     os_name: String,
@@ -233,7 +234,6 @@ struct SecurityConfig {
     expected_os_id: Option<String>,
     expected_os_version: Option<String>,
     expected_kernel_prefix: Option<String>,
-    self_heal_enabled: bool,
     self_heal_allowlist: BTreeSet<String>,
     self_heal_cooldown_seconds: u64,
     breach_gate: String,
@@ -414,14 +414,14 @@ fn parse_allowlist(extra: &[String]) -> Vec<String> {
 
 fn systemd_probe(allowlist: &[String]) -> SystemdProbe {
     let available = Command::new("systemctl")
-        .arg("--version")
+        .args(["show", "--property=SystemState", "--value"])
         .output()
-        .map(|o| o.status.success())
+        .map(|o| o.status.success() && !o.stdout.is_empty())
         .unwrap_or(false);
     if !available {
         return SystemdProbe {
             available: false,
-            allowlisted_units: vec![],
+            allowlisted_units: allowlist.iter().map(|unit| UnitState { unit: unit.clone(), active: "unknown".into() }).collect(),
             running_units: vec![],
             failed_units: vec![],
         };
@@ -430,7 +430,7 @@ fn systemd_probe(allowlist: &[String]) -> SystemdProbe {
         .iter()
         .map(|unit| UnitState {
             unit: unit.clone(),
-            active: cmd_lines("systemctl", &["is-active", "--quiet", unit], 1)
+            active: cmd_lines("systemctl", &["is-active", unit], 1)
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "inactive".to_string()),
@@ -532,7 +532,6 @@ fn capability_probe() -> CapabilityProbe {
     }
 }
 
-static LAST_HEAL: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 fn redact_evidence(input: &str) -> String {
     let lower = input.to_ascii_lowercase();
@@ -612,7 +611,6 @@ fn security_config(cli_listeners: &[String]) -> SecurityConfig {
         expected_os_id: std::env::var("SIFI_EXPECTED_OS_ID").ok().filter(|v| !v.trim().is_empty()),
         expected_os_version: std::env::var("SIFI_EXPECTED_OS_VERSION").ok().filter(|v| !v.trim().is_empty()),
         expected_kernel_prefix: std::env::var("SIFI_EXPECTED_KERNEL_PREFIX").ok().filter(|v| !v.trim().is_empty()),
-        self_heal_enabled: std::env::var("SIFI_SELF_HEAL_ENABLED").as_deref() == Ok("true"),
         self_heal_allowlist,
         self_heal_cooldown_seconds,
         breach_gate: std::env::var("SIFI_BREACH_GATE").unwrap_or_else(|_| "quarantine_on_high".to_string()),
@@ -1110,7 +1108,7 @@ fn collect_security_audit(
 
 fn evaluate_self_healing(
     cfg: &SecurityConfig,
-    systemd: &SystemdProbe,
+    _systemd: &SystemdProbe,
     findings: &mut [SecurityFinding],
 ) -> SelfHealingStatus {
     let has_breach = findings.iter().any(|f| matches!(f.severity.as_str(), "high" | "critical"));
@@ -1118,8 +1116,6 @@ fn evaluate_self_healing(
     let mut actions = Vec::new();
     let mode = if has_breach && cfg.breach_gate == "quarantine_on_high" {
         "quarantine"
-    } else if cfg.self_heal_enabled {
-        "bounded_auto_heal"
     } else {
         "observe_only"
     };
@@ -1133,40 +1129,12 @@ fn evaluate_self_healing(
                 "escalated"
             }.to_string();
         }
-    } else if cfg.self_heal_enabled && mode == "bounded_auto_heal" {
-        let now = now_unix();
-        let mut guard = LAST_HEAL.lock().unwrap_or_else(|e| e.into_inner());
-        let state = guard.get_or_insert_with(HashMap::new);
-        for unit in &systemd.failed_units {
-            if !cfg.self_heal_allowlist.contains(unit) { continue; }
-            let key = format!("{}:{unit}", host_uid());
-            let last = state.get(&key).copied().unwrap_or(0);
-            if now.saturating_sub(last) < cfg.self_heal_cooldown_seconds {
-                actions.push(format!("cooldown_active:{unit}"));
-                continue;
-            }
-            let ok = Command::new("systemctl")
-                .args(["--quiet", "restart", unit])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            state.insert(key, now);
-            actions.push(if ok { format!("auto_restarted:{unit}") } else { format!("restart_failed:{unit}") });
-            for f in findings.iter_mut() {
-                if f.category == "service_drift" && f.evidence.iter().any(|e| e.contains(unit)) {
-                    f.remediation_status = if ok { "auto_remediated" } else { "escalated" }.to_string();
-                }
-            }
-        }
-        if actions.is_empty() {
-            actions.push("none".to_string());
-        }
     } else {
-        actions.push("observe_only: set SIFI_SELF_HEAL_ENABLED=true with an explicit unit allowlist to enable bounded restarts".to_string());
+        actions.push("observe_only".to_string());
     }
 
     SelfHealingStatus {
-        enabled: cfg.self_heal_enabled && !has_breach,
+        enabled: false,
         mode: mode.to_string(),
         allowlist,
         cooldown_seconds: cfg.self_heal_cooldown_seconds,
@@ -1184,6 +1152,7 @@ fn collect_probe(extra_allowlist: &[String], cli_listeners: &[String]) -> ProbeR
     ProbeReport {
         schema_version: 3,
         collected_at_unix: now_unix(),
+        resources: resources::sample(),
         host_uid: host_uid(),
         hostname: gethostname::gethostname().to_string_lossy().to_string(),
         os_name,
@@ -1686,8 +1655,19 @@ fn cmd_run(env_path: &Path, heartbeat_seconds: u64, once: bool) -> Result<(), St
     let probe_url = format!("{base}/api/agent/probe");
     let probe_path = Path::new(&lease.probe_path);
     let mut last_digest = String::new();
+    let interval = heartbeat_seconds.clamp(10, 90);
+    let mut probe = collect_probe(&[], &[]);
+    let mut last_audit = std::time::Instant::now();
     loop {
-        let probe = collect_probe(&[], &[]);
+        // Cheap samples every heartbeat. Stagger expensive posture checks across hosts.
+        if last_audit.elapsed().as_secs() >= 300 + u64::from(std::process::id() % 60) {
+            probe = collect_probe(&[], &[]);
+            last_audit = std::time::Instant::now();
+        } else if !last_digest.is_empty() {
+            probe.resources = resources::sample();
+            probe.collected_at_unix = now_unix();
+            probe.systemd = systemd_probe(&parse_allowlist(&[]));
+        }
         if let Err(e) = write_probe_atomic(probe_path, &probe, true) {
             eprintln!("warning: could not write probe.json: {e}");
         }
@@ -1741,7 +1721,7 @@ fn cmd_run(env_path: &Path, heartbeat_seconds: u64, once: bool) -> Result<(), St
         if once {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_secs(heartbeat_seconds.max(10)));
+        std::thread::sleep(std::time::Duration::from_secs(interval));
     }
     Ok(())
 }

@@ -1,3 +1,4 @@
+process.env.SIFI_ADMIN_IPS = "127.0.0.1";
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
@@ -69,6 +70,7 @@ function makeDb({ tokens = [], memberships = [membershipRow()] } = {}) {
 
 function makeReq(authorization) {
   return {
+    socket:{remoteAddress:"127.0.0.1"},
     header(name) {
       return name.toLowerCase() === "authorization" ? authorization : "";
     },

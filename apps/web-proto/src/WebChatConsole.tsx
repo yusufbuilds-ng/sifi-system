@@ -32,7 +32,7 @@ type SendError = {
   message: string;
 };
 
-const BASE_POLL_MS = 1500;
+const BASE_POLL_MS = 12000;
 const MAX_POLL_MS = 15000;
 const BACKOFF_FACTOR = 1.6;
 const FLUSH_INTERVAL_MS = 70;
@@ -138,8 +138,19 @@ function renderInline(text: string, depth = 0): ReactNode[] {
   return nodes;
 }
 
+function safeMessage(text:string) {
+  if (/[{}]|<\/?(?:tool_call|function_call)>/i.test(text)) return "Tool data hidden. No execution confirmed.";
+  return text.replace(/\b(?:gsk_|sk-|sifi_(?:tok|enroll|host)_)[\w-]+|Bearer\s+\S+|(?:postgres(?:ql)?|rediss?):\/\/\S+/gi,"[redacted]")
+    .replace(/[\w-]{0,80}(?:token|password|secret|api[_-]?key|authorization|cookie)\s*[:=]\s*[^\n,;]+/gi,"[redacted]");
+}
+
 const MarkdownContent = memo(function MarkdownContent({ content, degraded = false }: { content: string; degraded?: boolean }) {
-  const source = balanceInlineMarkers(content.replace(/\r\n/g, "\n"));
+  const clean = safeMessage(content);
+  const parts = clean.split(" · ");
+  if (parts.length > 1 && /^(Uptime|Memory|Root disk|Kernel|Host status|Services|Load per CPU|Host probe|Failed services|Running services)$/.test(parts[0])) {
+    return <div className="check-result"><strong>{parts[0]}</strong><span>{parts[1]}</span>{parts.slice(2).map((part,i)=><small key={i}>{part}</small>)}</div>;
+  }
+  const source = balanceInlineMarkers(clean.replace(/\r\n/g, "\n"));
   const lines = source.length <= MAX_RENDER_CHARS ? source.split("\n") : source.slice(0, MAX_RENDER_CHARS).split("\n");
   if (lines.length > MAX_RENDER_LINES) lines.length = MAX_RENDER_LINES;
   const blocks: ReactNode[] = [];
@@ -351,7 +362,7 @@ export function WebChatConsole({
     let timer: number | undefined;
     const tick = async () => {
       if (cancelled) return;
-      const ok = await pollMessages();
+      const ok = document.hidden || activeStreamRef.current ? true : await pollMessages();
       if (cancelled) return;
       const nextDelay = ok ? BASE_POLL_MS : Math.min(Math.round(delayRef.current * BACKOFF_FACTOR), MAX_POLL_MS);
       delayRef.current = nextDelay;
@@ -377,7 +388,7 @@ export function WebChatConsole({
     let pendingDelta = "";
     let streamFailed = false;
     let streamErrorMessage = DROPPED_STREAM_MESSAGE;
-    let deliveryFailed = false;
+
     let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     const flushPending = () => {
       if (flushTimerRef.current !== undefined) {
@@ -413,11 +424,13 @@ export function WebChatConsole({
       }
       const contentType = res.headers.get("content-type") || "";
       if (!res.ok || !res.body || !contentType.includes("text/event-stream")) {
-        deliveryFailed = true;
+        setActiveTurn(null);
         reportRef.current("sendChat response", `status=${res.status}`);
         setSendError({
           text: bodyText,
-          message: "Message not delivered. Retry when ready.",
+          message: res.status===429 ? "Chat limit reached. Wait before sending again." :
+            res.status===403 ? "Request blocked. Live checks require separate approval." :
+            "Message not delivered. Retry when ready.",
         });
         return;
       }
@@ -494,7 +507,7 @@ export function WebChatConsole({
       } else if (mountedRef.current) {
         reportRef.current("sendChat", err);
         if (!accumulated) {
-          deliveryFailed = true;
+          setActiveTurn(null);
           setSendError({ text: bodyText, message: "Connection interrupted. Retry when ready." });
         } else {
           streamFailed = true;
@@ -512,18 +525,23 @@ export function WebChatConsole({
         } catch {}
       }
       if (activeStreamRef.current === abortController) activeStreamRef.current = null;
-      if (mountedRef.current && !deliveryFailed) setChatBusy(false);
+      if (mountedRef.current) setChatBusy(false);
     }
   }
 
   const showActive = activeTurn !== null;
+  const feed = useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    const list = feed.current;
+    if (list) list.scrollTop=list.scrollHeight;
+  },[messages,activeTurn]);
 
   return (
-    <section className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
+    <section className="operator-chat">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e2e8f0] px-5 py-4">
         <div>
-          <h3 className="font-display text-sm font-semibold tracking-tight text-slate-900">Web chat</h3>
-          <p className="mt-1 text-xs text-slate-500">Ask Sifi about your workspace and enrolled servers.</p>
+          <h3 className="font-display text-sm font-semibold tracking-tight text-slate-900">Operator chat</h3>
+          <p className="mt-1 text-xs text-slate-500">Readings come from the last agent sample. Live checks need approval.</p>
         </div>
         <span className="inline-flex items-center gap-1.5 rounded-sm border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-medium text-slate-600">
           <span className={`h-1.5 w-1.5 rounded-full ${backingOff || invalidIdentity || sendError ? "bg-slate-400" : "bg-emerald-500"}`} />
@@ -545,11 +563,11 @@ export function WebChatConsole({
       )}
 
       <div className="p-5">
-        <div className="flex max-h-[440px] flex-col gap-3 overflow-y-auto rounded-sm border border-slate-200/80 bg-slate-50/40 p-3">
+        <div ref={feed} className="chat-feed" role="log" aria-label="Conversation">
           {messages.length === 0 && !showActive && (
             <div className="px-2 py-8 text-center">
-              <p className="font-display text-sm font-medium text-slate-700">No messages yet</p>
-              <p className="mt-1 text-xs text-slate-500">Send a message to start a conversation with Sifi.</p>
+              <p className="font-display text-sm font-medium text-slate-700">What needs checking?</p>
+              <p className="mt-1 text-xs text-slate-500">Ask one question or choose a reading below.</p>
             </div>
           )}
 
@@ -576,7 +594,7 @@ export function WebChatConsole({
                         : "rounded-tl-none border border-slate-200 bg-white text-slate-900"
                   }`}
                 >
-                  {isUser ? <p className="whitespace-pre-wrap break-words">{m.content}</p> : <MarkdownContent content={m.content} degraded={degraded} />}
+                  {isUser ? <p className="whitespace-pre-wrap break-words">{safeMessage(m.content)}</p> : <MarkdownContent content={m.content} degraded={degraded} />}
                 </div>
                 {degraded && (
                   <div className="mt-1.5 flex items-center gap-2 px-1 text-[11px] text-slate-500">
@@ -602,7 +620,7 @@ export function WebChatConsole({
               <div className="ml-auto flex max-w-[88%] flex-col items-end">
                 <div className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-slate-500">You</div>
                 <div className="rounded-md rounded-tr-none bg-slate-900 px-3.5 py-2.5 text-sm text-white shadow-xs">
-                  <p className="whitespace-pre-wrap break-words">{activeTurn.text}</p>
+                  <p className="whitespace-pre-wrap break-words">{safeMessage(activeTurn.text)}</p>
                   {activeTurn.phase === "connecting" && <span className="mt-1 block text-[10px] text-slate-300">Sending…</span>}
                 </div>
               </div>
@@ -611,7 +629,7 @@ export function WebChatConsole({
                 <div className="mb-1 flex items-center gap-2 px-1">
                   <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-slate-500">Sifi</span>
                   {activeTurn.phase === "connecting" && (
-                    <span role="status" className="text-[10px] text-slate-400">Sifi is typing…</span>
+                    <span role="status" className="text-[10px] text-slate-400">Checking…</span>
                   )}
                   {activeTurn.phase === "streaming" && <span className="text-[10px] text-slate-400">Streaming…</span>}
                 </div>
@@ -667,6 +685,8 @@ export function WebChatConsole({
           </div>
         )}
 
+        <div className="shortcuts">{["Uptime","Memory usage","Root disk usage","Failed services"].map(q=>
+          <button key={q} type="button" disabled={chatBusy} onClick={()=>void submit(q)}>{q}</button>)}</div>
         <form onSubmit={(e) => { e.preventDefault(); void submit(); }} className="mt-3 rounded-sm border border-slate-200 bg-white focus-within:border-slate-400">
           <textarea
             value={chatText}
@@ -679,7 +699,7 @@ export function WebChatConsole({
             }}
             rows={2}
             maxLength={4000}
-            placeholder="Message Sifi · Enter to send, Shift+Enter for newline"
+            placeholder="Ask about a server or service…"
             aria-label="Message Sifi"
             className="w-full resize-none bg-transparent px-3 py-2.5 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none"
           />
@@ -690,7 +710,7 @@ export function WebChatConsole({
               disabled={chatBusy || !chatText.trim() || !token}
               className="rounded-sm bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white disabled:opacity-45"
             >
-              {chatBusy ? "Streaming…" : "Send"}
+              {chatBusy ? "Working…" : "Send"}
             </button>
           </div>
         </form>

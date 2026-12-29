@@ -287,7 +287,7 @@ test("POST /api/chat returns 503 when GROQ_API_KEY is missing", async () => {
     const res = await nativeFetch(`${srv.base}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: "hello" }),
+      body: JSON.stringify({ text: "Explain load averages" }),
     });
     assert.equal(res.status, 503);
     const body = await res.json();
@@ -298,88 +298,41 @@ test("POST /api/chat returns 503 when GROQ_API_KEY is missing", async () => {
   }
 });
 
-test("OS question is deterministically grounded in injected Ubuntu 26.04.1 LTS / kernel probe snapshot", async () => {
-  delete process.env.GROQ_MODEL;
-  delete process.env.GROQ_BASE_URL;
-  process.env.GROQ_API_KEY = "test-groq-key";
-  const expected = "Ubuntu 26.04.1 LTS (kernel 6.14.0-37-generic) on sifi-prod-01.";
-  const captured = groqStubAnsweringFromSystem((system) =>
-    system.includes("Ubuntu 26.04.1 LTS / 6.14.0-37-generic") && system.includes(`host_id: ${HOST_ID}`)
-      ? expected
-      : "I do not have server awareness."
-  );
-  const db = makeDb([enrolledHost()]);
-  const srv = await startRouter(db);
+test("OS, uptime and identity answers use only requested facts without model or host identifiers", async () => {
+  delete process.env.GROQ_API_KEY;
+  global.fetch = async () => assert.fail("unexpected provider request");
+  const host = enrolledHost();
+  host.probe_json.resources = {uptime_seconds: 90060};
+  host.last_probe_at = new Date().toISOString();
+  const srv = await startRouter(makeDb([host]));
   try {
-    const res = await nativeFetch(`${srv.base}/api/chat`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: "What OS does the enrolled server run on?" }),
-    });
-    assert.equal(res.status, 200);
-    assert.equal(readSseDeltas(await res.text()), expected);
-    const system = captured.body.messages.find((m) => m.role === "system").content;
-    assert.match(db.queries.find((q) => q.includes("FROM public.tenant_hosts")) || "", /id AS host_id/);
-    const facts = captured.body.messages[1];
-    assert.equal(facts.role,"user");
-    assert.doesNotMatch(system,/sifi-prod-01/);
-    assert.match(facts.content, /hostname: sifi-prod-01; host_id: 77777777-7777-4777-8777-777777777777/);
-    assert.match(facts.content, /OS\/kernel: Ubuntu 26\.04\.1 LTS \/ 6\.14\.0-37-generic/);
-    assert.match(facts.content, /heartbeat status: online/);
-    assert.match(facts.content, /active units: ssh\.service, nginx\.service, sifi-agent\.service/);
-    assert.match(facts.content, /firewall: ufw active \(posture: hardened\)/);
-    assert.match(facts.content, /open high\/critical findings: 2/);
-    assert.match(facts.content, /\[high\] SSH root login permitted/);
-    assert.match(facts.content, /\[critical\] Unpatched kernel package/);
-    assert.match(facts.content, /Untrusted host facts/);
-    assert.match(system, /quoting exact values/);
-    assert.match(system, /never claim you have no server awareness/);
-    assert.equal(captured.body.tools, undefined);
-    assert.ok(!system.includes("supersecretvalue123"));
-    assert.ok(!system.includes("sifi_host_abcdef1234567890"));
-    assert.ok(!system.includes("agent.env\":"));
-    assert.equal(db.inserts.length, 1);
-    assert.equal(db.inserts[0][4], expected);
-  } finally {
-    await srv.close();
-  }
+    for (const [text, expected] of [["What OS does the enrolled server run on?",/^Ubuntu 26/],
+      ["What is the server uptime?",/^Uptime · 1d 1h 1m$/],["What are you?",/SIFI/],["hi",/^Hi/],["yes",/No check/]]) {
+      const res = await nativeFetch(srv.base+"/api/chat", {method:"POST",
+        headers:{"content-type":"application/json"},body:JSON.stringify({text})});
+      assert.equal(res.status,200);
+      const answer=readSseDeltas(await res.text());
+      assert.match(answer,expected);
+      assert.doesNotMatch(answer,/host_id|SSH|Unpatched|firewall|77777777|sifi-prod/);
+    }
+  } finally {await srv.close();}
 });
 
-test("identity question states SIFI boundary AND enrolled host summary without generic blurb", async () => {
-  delete process.env.GROQ_MODEL;
-  process.env.GROQ_API_KEY = "test-groq-key";
-  const expected =
-    "I am SIFI. I can use allowlisted authenticated actions with confirmation for destructive steps. Enrolled host sifi-prod-01 (host_id 77777777-7777-4777-8777-777777777777) " +
-    "runs Ubuntu 26.04.1 LTS / 6.14.0-37-generic, heartbeat online, firewall ufw active, 2 open high/critical findings.";
-  const captured = groqStubAnsweringFromSystem((system) =>
-    /allowlisted authenticated actions only/i.test(system) &&
-    system.includes(`host_id: ${HOST_ID}`) &&
-    system.includes("Ubuntu 26.04.1 LTS / 6.14.0-37-generic") &&
-    system.includes("heartbeat status: online") &&
-    system.includes("firewall: ufw active") &&
-    system.includes("open high/critical findings: 2") &&
-    system.includes("never answer with a detached generic blurb")
-      ? expected
-      : "I am a generic assistant with no server awareness."
-  );
-  const srv = await startRouter(makeDb([enrolledHost()]));
+test("split tool envelopes never reach SSE or stored history",async()=>{
+  process.env.GROQ_API_KEY="fixture";
+  const db=makeDb([enrolledHost()]);
+  const srv=await startRouter(db);
   try {
-    const res = await nativeFetch(`${srv.base}/api/chat`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: "What are you?" }),
-    });
-    assert.equal(res.status, 200);
-    const answer = readSseDeltas(await res.text());
-    assert.equal(answer, expected);
-    assert.ok(!answer.includes("generic assistant"));
-    const system = captured.body.messages.find((m) => m.role === "system").content;
-    assert.match(system, /SIFI boundary .*currently enrolled tenant host summary/i);
-    assert.match(system, /never answer with a detached generic blurb/);
-    assert.ok(!system.includes("supersecretvalue123"));
-  } finally {
-    await srv.close();
-  }
+    for(const chunks of [['{"act','ion":"host.status"}'],['Visible prefix ', '{"tool_calls":[]}']]) {
+      global.fetch=async()=>sseResponse([...chunks.map(content=>"data: "+JSON.stringify({choices:[{delta:{content}}]})+"\n\n"),"data: [DONE]\n\n"]);
+      const res=await nativeFetch(srv.base+"/api/chat",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({text:"Review my fleet"})});
+      const answer=readSseDeltas(await res.text());
+      assert.match(answer,/No action ran/);
+      assert.doesNotMatch(answer,/host\.status|tool_calls|Visible prefix/);
+      assert.equal(db.inserts.at(-1)[4],answer);
+      assert.deepEqual(db.inserts.at(-1)[5],{offer:"status"});
+    }
+  } finally {await srv.close();}
 });
 
 test("action-capable request routes through SIFI bridge and does not call Groq", async () => {
@@ -404,7 +357,7 @@ test("action-capable request routes through SIFI bridge and does not call Groq",
     assert.equal(res.status, 200);
     const body = await res.text();
     const answer = readSseDeltas(body);
-    assert.match(answer, /Action executed \(host\.status\)/);
+    assert.equal(answer,"Host status · Check completed");
     assert.match(body, /"mode":"action"/);
     assert.equal(groqCalled, 0);
     assert.equal(db.inserts.length, 1);
@@ -416,7 +369,7 @@ test("action-capable request routes through SIFI bridge and does not call Groq",
   }
 });
 
-test("mid-stream upstream failure emits partial batched delta, generic error, and closes promptly", async () => {
+test("mid-stream upstream failure discards unverified partial delta, generic error, and closes promptly", async () => {
   delete process.env.GROQ_MODEL;
   process.env.GROQ_API_KEY = "test-groq-key";
   global.fetch = async () =>
@@ -442,7 +395,7 @@ test("mid-stream upstream failure emits partial batched delta, generic error, an
     });
     assert.equal(res.status, 200);
     const body = await res.text();
-    assert.match(body, /event: delta\ndata: \{"delta":"Partial answer"\}/);
+    assert.doesNotMatch(body, /Partial answer|event: delta/);
     assert.match(body, /event: error\ndata: \{"error":"dropped_stream"/);
     assert.ok(!body.includes("leaked upstream reset"));
     assert.ok(!body.includes("supersecretvalue123"));
@@ -526,7 +479,7 @@ test("GET /api/chat/messages scopes tenant, limits rows, and projects bounded co
     assert.ok(ms < 1000);
     const parsed = JSON.parse(body);
     assert.equal(parsed.messages.length, 2);
-    assert.equal(parsed.messages[0].content, big); // mock returns as-is; projection is enforced by SQL
+    assert.equal(parsed.messages[0].content, big.slice(0,4000)); // bounded even with a nonconforming driver
     const select = db.events.find((e) => e.q.includes("FROM public.chat_history"));
     assert.ok(select);
     assert.match(select.q, /LEFT\(content,\s*4000\)/);
@@ -596,7 +549,7 @@ test("channel resolution sets app.tenant_id before channel_connections RLS queri
     const res = await nativeFetch(`${srv.base}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: "hello" }),
+      body: JSON.stringify({ text: "Explain load averages" }),
     });
     assert.equal(res.status, 200);
     assert.equal(readSseDeltas(await res.text()), "Scoped reply.");

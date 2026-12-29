@@ -2,7 +2,7 @@ import type { RequestHandler } from "express";
 import type { IdentityRequest } from "./identityAuth.js";
 import {getTokenPool} from "./opaqueTokens.js";
 
-type Event = "auth"|"chat"|"action"|"telegram"|"access"|"quota";
+type Event = "source_denied"| "auth"|"chat"|"action"|"telegram"|"access"|"quota";
 // Never serialize request bodies, headers, URL parameters or exception text.
 export const auditLog: RequestHandler = (req:IdentityRequest,res,next) => {
   let recorded = false;
@@ -10,7 +10,7 @@ export const auditLog: RequestHandler = (req:IdentityRequest,res,next) => {
     if (recorded) return;
     recorded = true;
     const path = req.originalUrl.split("?")[0];
-    const event:Event = status === 429 ? "quota" : res.locals.action ? "action"
+    const event:Event = res.locals.sourceDenied ? "source_denied" : status === 429 ? "quota" : res.locals.action ? "action"
       : path.startsWith("/api/auth/") ? "auth" : path.startsWith("/api/chat") ? "chat"
       : path === "/webhooks/telegram" ? "telegram" : "access";
     const fields = [req.tenantId ?? res.locals.tenantId ?? null,

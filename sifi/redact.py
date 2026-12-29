@@ -48,3 +48,9 @@ def safe_json(value: Any, *, limit: int = 8000) -> str:
     except Exception:
         raw = redact_text(repr(value), limit=limit)
     return raw[:limit]
+
+
+def chat_text(value: str) -> str:
+    if re.search(r"[{}]|</?(?:tool_call|function_call)>", value, re.I):
+        return "Tool data hidden. No execution confirmed."
+    return redact_text(value)

@@ -1,3 +1,4 @@
+import {hostReading, redactContextText} from "./operator.js";
 import { requireAdmin } from "./rbac.js";
 import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
@@ -117,12 +118,7 @@ function asString(value: unknown, max = 256): string | null {
 }
 
 function redactProbeString(value: string, limit = 2000): string {
-  return value
-    .replace(/sifi_tok_[A-Za-z0-9_-]{20,}/g, "sifi_tok_<redacted>")
-    .replace(/sifi_host_[A-Za-z0-9_-]{20,}/g, "sifi_host_<redacted>")
-    .replace(/sifi_enroll_[A-Za-z0-9_-]{20,}/g, "sifi_enroll_<redacted>")
-    .replace(/\b(token|secret|password|api[_-]?key|authorization|bearer)\s*[=:]\s*\S+/gi, "$1=<redacted>")
-    .slice(0, limit);
+  return redactContextText(value,limit);
 }
 
 function sanitizeProbeJson(input: unknown, depth = 0): Record<string, unknown> {
@@ -130,7 +126,7 @@ function sanitizeProbeJson(input: unknown, depth = 0): Record<string, unknown> {
   const src = asObject(input);
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(src).slice(0, 100)) {
-    if (/secret|token|password|api[_-]?key|private|env|enrollment_token/i.test(k)) continue;
+    if (/secret|token|password|api[_-]?key|private|env|enrollment_token|cookie|authorization|credential|allow_?list(?!ed_units$)|whitelist/i.test(k)) continue;
     if (typeof v === "string") out[k] = redactProbeString(v);
     else if (typeof v === "number" || typeof v === "boolean" || v === null) out[k] = v;
     else if (Array.isArray(v)) {
@@ -313,7 +309,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
                 (SELECT count(*)::int FROM public.tenant_hosts h
                   WHERE h.tenant_id = t.tenant_id AND h.enrollment_key_id = t.id AND h.revoked_at IS NULL) AS connected_hosts
          FROM public.agent_enrollment_tokens t
-         LEFT JOIN public.tenant_users u ON u.id = t.created_by_user_id
+         LEFT JOIN public.tenant_users u ON u.id = t.created_by_user_id AND u.tenant_id = t.tenant_id
          WHERE t.tenant_id = $1::uuid
          ORDER BY t.created_at DESC
          LIMIT 100`,
@@ -393,7 +389,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
                 u.email AS created_by_email, t.created_by, t.created_at, t.last_used_at,
                 t.expires_at, t.revoked_at, t.enrollment_count, t.used_at, t.reusable
          FROM public.agent_enrollment_tokens t
-         LEFT JOIN public.tenant_users u ON u.id = t.created_by_user_id
+         LEFT JOIN public.tenant_users u ON u.id = t.created_by_user_id AND u.tenant_id = t.tenant_id
          WHERE t.id = $1::uuid AND t.tenant_id = $2::uuid
          FOR UPDATE OF t`,
         [tokenId, tenantId]
@@ -440,7 +436,7 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
                 u.email AS created_by_email, t.created_by, t.created_at, t.last_used_at,
                 t.expires_at, t.revoked_at, t.enrollment_count, t.used_at, t.reusable
          FROM public.agent_enrollment_tokens t
-         LEFT JOIN public.tenant_users u ON u.id = t.created_by_user_id
+         LEFT JOIN public.tenant_users u ON u.id = t.created_by_user_id AND u.tenant_id = t.tenant_id
          WHERE t.id = $1::uuid AND t.tenant_id = $2::uuid
          FOR UPDATE OF t`,
         [tokenId, tenantId]
@@ -629,17 +625,17 @@ export function createAgentRouter(options: AgentRouterOptions = {}): Router {
       await client.query("BEGIN");
       await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
       const r = await client.query(
-        `SELECT id, host_uid, hostname, os_name, os_version, agent_version, probe_json,
-                last_heartbeat_at, last_probe_at, enrolled_at, revoked_at, revocation_reason,
-                enrollment_key_id, created_at, updated_at
-         FROM public.tenant_hosts
-         WHERE tenant_id = $1::uuid
-         ORDER BY created_at DESC
+        `SELECT h.hostname, h.os_name, h.os_version, h.probe_json,
+                h.last_heartbeat_at, h.last_probe_at, w.codes, w.checked_at, w.changed_at
+         FROM public.tenant_hosts h
+         LEFT JOIN public.host_watch w ON (w.tenant_id,w.host_id)=(h.tenant_id,h.id)
+         WHERE h.tenant_id = $1::uuid AND h.revoked_at IS NULL
+         ORDER BY cardinality(w.codes) DESC NULLS LAST, h.hostname, h.id
          LIMIT $2`,
         [tenantId, limit]
       );
       await client.query("COMMIT");
-      return res.json({ ok: true, hosts: r.rows });
+      return res.json({ ok: true, hosts: r.rows.map(hostReading) });
     } catch (err) {
       await client.query("ROLLBACK").catch(() => {});
       throw err;

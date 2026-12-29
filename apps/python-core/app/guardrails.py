@@ -72,6 +72,8 @@ def redact_secrets(text: str, *, limit: int = 4000) -> str:
         value = os.getenv(name, "").strip()
         if len(value) >= 8:
             text = text.replace(value, "[REDACTED]")
+    text = re.sub(r"(?i)\b(?:sifi_(?:tok|enroll|host)_|gsk_|sk-)[\w-]+", "[REDACTED]", text)
+    text = re.sub(r"(?i)\b[\w-]{0,80}(?:password|secret|token|key|cookie|authorization)\s*[:=]\s*[^,;\n]+", "[REDACTED]", text)
     redacted = re.sub(r"Bearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]", text, flags=re.I)
     redacted = CREDENTIAL_URL_RE.sub("[REDACTED_URL]", redacted)
     redacted = re.sub(r"(sk|gsk)_[A-Za-z0-9_\-]{8,}", "[REDACTED_KEY]", redacted)
@@ -113,3 +115,9 @@ def external_data(value: Any, limit: int = 1500) -> str:
     """Serialize external facts for non-system messages only."""
     import json
     return redact_secrets(json.dumps(prune_tool_output(value), ensure_ascii=True, default=str), limit=limit)
+
+
+def chat_text(value: str) -> str:
+    if re.search(r"[{}]|</?(?:tool_call|function_call)>", value, re.I):
+        return "Tool data hidden. No execution confirmed."
+    return redact_secrets(value)

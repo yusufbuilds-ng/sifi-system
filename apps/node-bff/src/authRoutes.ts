@@ -1,3 +1,4 @@
+import {enforceSource} from "./accessPolicy.js";
 import crypto from "node:crypto";
 import { Router } from "express";
 import { Pool } from "pg";
@@ -93,6 +94,11 @@ authRouter.post("/api/auth/login", async (req, res) => {
     if (!row || !valid) {
       return res.status(401).json({ ok: false, error: "invalid_credentials" });
     }
+    const role = await client.query("SELECT public.beta_login_role($1,$2) AS role",[row.tenant_id,row.id]);
+    res.locals.tenantId = row.tenant_id;
+    res.locals.userId = row.id;
+    if (!role.rows[0]?.role) return res.sendStatus(401);
+    if (!enforceSource(req,res,role.rows[0].role)) return;
     const token = await issueSession(client,row.tenant_id,row.id);
     res.locals.tenantId = row.tenant_id; res.locals.userId = row.id;
     return res.json({ ok: true, token, tenant_id: row.tenant_id });

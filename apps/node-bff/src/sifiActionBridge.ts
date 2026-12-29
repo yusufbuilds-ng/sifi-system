@@ -74,6 +74,10 @@ export function detectHostAction(text: string): { action: string; args: Record<s
   if (!t) return null;
   // explicit/destructive requests are never auto-executed here; they go through bridge gate as non-allowlisted/destructive.
   const asks = /\b(run|execute|check|show|get|fetch|restart|stop|start|reboot|delete|remove|install|apply|fix|patch|deploy|run command|shell)\b/.test(t);
+  // command-like but not safely mappable: return a sentinel so we escalate/block cleanly (no shell).
+  if (/\b(allow[ _-]?list|whitelist|authorized_keys|nftables|run command|shell|bash|powershell|restart|stop|start|reboot|delete|remove|install|apply|fix|patch|deploy)\b/.test(t)) {
+    return { action: "host.exec.requested", args: { request: String(text || "").slice(0, 500) }, destructive: true };
+  }
   if (!asks) return null;
 
   // safe allowlisted read-only actions
@@ -87,9 +91,5 @@ export function detectHostAction(text: string): { action: string; args: Record<s
     return { action: "net.ping", args: m ? { host: m[1] } : {}, destructive: false };
   }
 
-  // command-like but not safely mappable: return a sentinel so we escalate/block cleanly (no shell).
-  if (/\b(run command|shell|bash|powershell|restart|stop|start|reboot|delete|remove|install|apply|fix|patch|deploy)\b/.test(t)) {
-    return { action: "host.exec.requested", args: { request: String(text || "").slice(0, 500) }, destructive: true };
-  }
   return null;
 }

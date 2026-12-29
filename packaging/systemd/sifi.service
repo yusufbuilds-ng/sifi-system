@@ -5,12 +5,22 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=-/etc/sifi-agent/agent.env
-ExecStart=/usr/local/bin/sifi-agent --env-file /etc/sifi-agent/agent.env run --heartbeat-seconds 60
+DynamicUser=yes
+LoadCredential=lease:/etc/sifi-agent/agent.env
+ExecStart=/usr/local/bin/sifi-agent --env-file %d/lease run --heartbeat-seconds 60
 Restart=on-failure
 RestartSec=10
 NoNewPrivileges=true
 PrivateTmp=true
+
+CapabilityBoundingSet=
+ProtectSystem=strict
+StateDirectory=sifi-agent
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=-/run/docker.sock -/run/systemd/private -/run/dbus/system_bus_socket -/etc/nftables.conf -/etc/nftables.d
 
 [Install]
 WantedBy=multi-user.target

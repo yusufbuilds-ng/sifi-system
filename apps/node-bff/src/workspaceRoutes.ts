@@ -1,3 +1,4 @@
+import {displayText} from "./operator.js";
 import { canAdmin, requireAdmin } from "./rbac.js";
 import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
@@ -77,7 +78,7 @@ workspaceRouter.get("/api/telemetry/tool-runs", requireIdentity, requireAdmin, a
     await client.query("BEGIN");
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
     const r = await client.query(
-      `SELECT id, tool_name, status, latency_ms, input_payload, output_payload, created_at
+      `SELECT id, tool_name, status, latency_ms, created_at
        FROM public.tool_runs
        WHERE tenant_id = $1::uuid
        ORDER BY created_at DESC
@@ -85,7 +86,7 @@ workspaceRouter.get("/api/telemetry/tool-runs", requireIdentity, requireAdmin, a
       [tenantId, limit]
     );
     await client.query("COMMIT");
-    return res.json({ ok: true, tool_runs: r.rows });
+    return res.json({ ok: true, tool_runs: r.rows.map(row=>({...row,tool_name:displayText(row.tool_name)})) });
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
     throw err;
@@ -103,7 +104,7 @@ workspaceRouter.get("/api/telemetry/memory", requireIdentity, requireAdmin, asyn
     await client.query("BEGIN");
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
     const r = await client.query(
-      `SELECT id, tier, memory_key, content, metadata, created_at, updated_at
+      `SELECT id, tier, memory_key, created_at, updated_at
        FROM public.memories
        WHERE tenant_id = $1::uuid
        ORDER BY created_at DESC
@@ -111,7 +112,7 @@ workspaceRouter.get("/api/telemetry/memory", requireIdentity, requireAdmin, asyn
       [tenantId, limit]
     );
     await client.query("COMMIT");
-    return res.json({ ok: true, memories: r.rows });
+    return res.json({ ok: true, memories: r.rows.map(({id,tier,created_at})=>({id,tier,created_at})) });
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
     throw err;

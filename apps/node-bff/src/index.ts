@@ -1,5 +1,6 @@
 import { auditLog } from "./auditLog.js";
 import { reserveChat } from "./chatRateLimit.js";
+import {startHostWatch} from "./monitor.js";
 import dns from "node:dns";
 import net from "node:net";
 dns.setDefaultResultOrder("ipv4first");
@@ -106,6 +107,7 @@ app.post("/webhooks/telegram", async (req, res) => {
   } catch { return res.sendStatus(503); }
 });
 
+const stopWatch = startHostWatch();
 const stopExpirySweeper = startExpirySweeper();
 
 const portRaw = (process.env.PORT || process.env.NODE_PORT || "").trim();
@@ -179,6 +181,7 @@ async function shutdown(signal: string) {
   });
   const force = setTimeout(() => process.exit(1), 15_000);
   force.unref();
+  stopWatch();
   stopExpirySweeper();
   await Promise.allSettled([
     outboundWorker.close(),

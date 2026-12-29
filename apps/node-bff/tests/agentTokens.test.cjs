@@ -402,10 +402,12 @@ test("enrollment token exchange binds key lineage; revocation immediately discon
     const probeBefore = await req(srv.base, "/api/agent/probe", {
       method: "POST",
       bearer: enrolled.body.host_secret,
-      body: { probe_json: { os: { id: "ubuntu", version_id: "24.04" }, docker: { socket_present: false } } },
+      body: { probe_json: { admin_allowlist: ["192.0.2.9"], os: { id: "ubuntu", version_id: "24.04" }, docker: { socket_present: false } } },
     });
     assert.equal(probeBefore.status, 200);
     assert.equal(store.hosts[0].probe_json.docker.socket_present, false);
+    assert.equal(store.hosts[0].probe_json.admin_allowlist, undefined);
+    assert.equal((await req(srv.base,"/api/agent/allowlist",{method:"PUT",bearer:enrolled.body.host_secret,body:{}})).status,404);
 
     const revoked = await req(srv.base, `/api/agent/enrollment-tokens/${tokenId}/revoke`, { method: "POST" });
     assert.equal(revoked.status, 200);

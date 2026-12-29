@@ -118,7 +118,7 @@ def persist_turn_and_fetch_context(ctx: AgentContext, text: str, limit: int = 6)
                     FROM chat_history
                     WHERE tenant_id = %s::uuid
                       AND channel_connection_id = %s::uuid
-                      AND external_user_id = %s
+                      AND external_user_id = %s AND NOT quarantined
                     ORDER BY created_at DESC
                     LIMIT %s
                     """,
@@ -250,7 +250,8 @@ async def handle_inbound(job, token):
         role = await asyncio.to_thread(telegram_membership, ctx, data.get("member_id"))
         if not role:
             return {"status": "rejected", "reason": "membership"}
-        data.update(verified_role=role, verified_user_id=data["member_id"])
+        # Messaging transports have no verified admin source IP.
+        data.update(verified_role="member", verified_user_id=data["member_id"])
         ctx = replace(ctx, external_user_id="tg:" + data["member_id"])
 
     logger.info("Processing inbound job id=%s channel=%s tenant=%s", ctx.job_id or job_log_id, ctx.channel_type, ctx.tenant_id)

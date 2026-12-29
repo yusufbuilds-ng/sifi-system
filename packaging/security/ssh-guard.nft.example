@@ -1,0 +1,14 @@
+# Owner-managed example only. Replace documentation addresses and verify the
+# SSH port and recovery access out of band BEFORE installing in the host firewall.
+table inet owner_ssh {
+  set owners4 { type ipv4_addr; elements = { 192.0.2.1 } }
+  set owners6 { type ipv6_addr; elements = { 2001:db8::1 } }
+  chain input {
+    type filter hook input priority -10; policy accept;
+    tcp dport 22 ct state established,related accept
+    tcp dport 22 ip saddr @owners4 accept
+    tcp dport 22 ip6 saddr @owners6 accept
+    tcp dport 22 limit rate 5/minute burst 10 packets log prefix "owner-ssh-denied "
+    tcp dport 22 counter drop
+  }
+}

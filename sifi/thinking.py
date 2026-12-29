@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .redact import chat_text
+
 import hashlib
 import json
 import re
@@ -98,11 +100,11 @@ class ThinkingEngine:
         exact_key = _cache_key("exact", question)
         cached = self.store.cache_get(exact_key)
         if cached:
-            return ThinkResult(answer=self.router.ensure_plain_text(cached) if force_plain_text else cached, route="cache:exact", provider="cache", cached=True)
+            return ThinkResult(answer=chat_text(self.router.ensure_plain_text(cached) if force_plain_text else cached), route="cache:exact", provider="cache", cached=True)
 
         semantic = self.store.cache_get_semantic(question, min_similarity=0.92)
         if semantic:
-            return ThinkResult(answer=self.router.ensure_plain_text(semantic) if force_plain_text else semantic, route="cache:semantic", provider="cache", cached=True)
+            return ThinkResult(answer=chat_text(self.router.ensure_plain_text(semantic) if force_plain_text else semantic), route="cache:semantic", provider="cache", cached=True)
 
         context = self.ragis.ground_prompt(question, max_chars=self.config.budgets.max_context_chars)
         system = (
@@ -127,6 +129,7 @@ class ThinkingEngine:
                     temperature=0.2,
                 )
                 text = (result.text or "").strip() or "I do not have enough verified information to answer."
+                text = chat_text(text)
                 if force_plain_text:
                     text = self.router.ensure_plain_text(text)
                 self.store.record_rate_event(provider.config.name, result.prompt_tokens + result.completion_tokens or _estimate_tokens(prompt_text))
@@ -146,7 +149,7 @@ class ThinkingEngine:
             )
         else:
             fallback = "I could not reach a model and no verified context was found. Ask for a specific supported check."
-        return ThinkResult(answer=fallback, route="fallback", provider="none", cached=False, grounded=bool(context.strip()))
+        return ThinkResult(answer=chat_text(fallback), route="fallback", provider="none", cached=False, grounded=bool(context.strip()))
 
     def plan_json(self, goal: str, *, context: str = "") -> dict[str, Any]:
         """Structured JSON planner for autonomous runs (no substring heuristics)."""

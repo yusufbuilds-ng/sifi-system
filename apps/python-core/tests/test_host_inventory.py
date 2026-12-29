@@ -104,11 +104,18 @@ class HostInventoryTests(unittest.TestCase):
         self.assertEqual(hosts[0]["host_uid"], "machine-123")
         self.assertEqual(hosts[0]["probe_json"]["os"]["id"], "ubuntu")
 
+    def test_uptime_is_not_time_since_enrollment(self):
+        row = dict(HOST_ROW)
+        self.assertIn("hasn’t been reported",host_inventory.answer_host_question("uptime", [row]))
+        row["probe_json"] = {"resources":{"uptime_seconds":90060}}
+        self.assertEqual(host_inventory.answer_host_question("What is the server uptime?",[row]),
+                         "Uptime · 1d 1h 1m at last sample.")
+
     def test_os_question_is_grounded_from_probe(self):
         answer = host_inventory.answer_host_question("What OS is the server running?", [HOST_ROW])
         self.assertIn("Ubuntu 24.04", answer)
         self.assertIn("x86_64", answer)
-        self.assertIn("Last probe:", answer)
+        self.assertNotIn("Last probe:", answer)
 
     def test_service_and_docker_questions_grounded(self):
         services = host_inventory.answer_host_question("Which running services allowlisted?", [HOST_ROW])
@@ -141,7 +148,7 @@ class HostInventoryTests(unittest.TestCase):
         answer = host_inventory.answer_host_question("Any security findings?", [row])
         context = host_inventory.host_inventory_context([row])
         self.assertNotIn("sifi_tok_abcdef123456", answer + context)
-        self.assertIn("<redacted>", context)
+        self.assertNotIn("evidence", context)
 
     def test_cloud_agnostic_probe_and_security_findings_parse(self):
         probe = {

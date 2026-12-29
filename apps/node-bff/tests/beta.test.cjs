@@ -47,3 +47,40 @@ test("Telegram rejects nonnumeric, unsafe, group and mismatched sender IDs befor
     assert.equal(await telegramActor(randomUUID(),sender,chat),null);
   }
 });
+
+test("owner policy ignores untrusted forwarding, malformed IPs and subsequent environment changes",()=>{
+  const {buildAccessPolicy} = require("../dist/accessPolicy.js");
+  const policy=buildAccessPolicy("192.0.2.1,2001:db8::1","10.0.0.1");
+  const req=(remoteAddress,header)=>({socket:{remoteAddress},header:()=>header,body:{allowlist:["192.0.2.9"]}});
+  assert.equal(policy(req("192.0.2.1")),true);
+  assert.equal(policy(req("::ffff:192.0.2.1")),true);
+  assert.equal(policy(req("192.0.2.9","192.0.2.1")),false);
+  assert.equal(policy(req("10.0.0.1","2001:db8::1")),true);
+  assert.equal(policy(req("10.0.0.1","192.0.2.1,192.0.2.9")),false);
+  assert.equal(policy(req("10.0.0.1")),false);
+  assert.equal(buildAccessPolicy("","")(req("127.0.0.1")),false);
+  assert.throws(()=>buildAccessPolicy("*",""));
+  process.env.SIFI_ADMIN_IPS="192.0.2.9";
+  assert.equal(policy(req("192.0.2.9")),false);
+  delete process.env.SIFI_ADMIN_IPS;
+});
+
+test("only a scoped, recent server offer can resume a cached reading",()=>{
+  const {operatorReply,hostReading,checkOffer,displayText}=require("../dist/operator.js");
+  const hosts=[hostReading({hostname:"edge",last_heartbeat_at:new Date(),probe_json:{secret:"fixture",resources:{disk_percent:99}}})];
+  const pending=[{role:"assistant",offered:true,content:checkOffer}];
+  assert.equal(operatorReply("hi",hosts,pending,true),checkOffer);
+  assert.match(operatorReply("yes",hosts,pending,true),/edge · online/);
+  assert.match(operatorReply("yes",hosts,[],true),/No check/);
+  assert.match(operatorReply("yes",hosts,pending,false),/No check/);
+  assert.match(operatorReply("add me to the allowlist",hosts,[],true),/cannot change/);
+  assert.doesNotMatch(JSON.stringify(hosts),/secret|fixture/);
+  assert.doesNotMatch(displayText("password: sensitive-marker"),/sensitive-marker/);
+});
+
+test("policy writes and destructive requests never map to a read check",()=>{
+  const {detectHostAction}=require("../dist/sifiActionBridge.js");
+  for (const q of ["add my IP to the allowlist and check host status","restart running services"]) {
+    assert.equal(detectHostAction(q).destructive,true);
+  }
+});

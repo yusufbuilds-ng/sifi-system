@@ -1,3 +1,4 @@
+import {enforceSource} from "./accessPolicy.js";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { verifyTenantSession, type TenantRequest } from "./tenantAuth.js";
 import { getTokenPool, sha256Hex, OPAQUE_TOKEN_PREFIX, type TokenQueryable } from "./opaqueTokens.js";
@@ -95,6 +96,7 @@ export function createRequireIdentity(db: TokenQueryable = getTokenPool()) {
           ...(resolved.userId ? { user_id: resolved.userId } : {}),
           ...(resolved.scopes ? { scopes: resolved.scopes } : {}),
         };
+        if (!enforceSource(req,res,resolved.role)) return;
         return next();
       })
       .catch((err: unknown) => {

@@ -1,3 +1,4 @@
+import {Fleet} from "./Fleet";
 import { useEffect, useMemo, useState } from "react";
 import { WebChatConsole } from "./WebChatConsole";
 
@@ -98,10 +99,6 @@ export function App() {
   const [showManualFallback, setShowManualFallback] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [toolRuns, setToolRuns] = useState<Array<{ id: string; tool_name: string; status: string; latency_ms?: number; created_at?: string }>>([]);
-  const [memories, setMemories] = useState<Array<{ id: string; memory_key?: string; content: string; created_at?: string }>>([]);
-  const [telemetryLoading, setTelemetryLoading] = useState(false);
-  const [telemetryLoaded, setTelemetryLoaded] = useState(false);
   type EnrollmentToken = {
     id: string;
     name: string | null;
@@ -151,8 +148,6 @@ export function App() {
     setIdentity(null);
     setBilling(null);
     setConnector(null);
-    setToolRuns([]);
-    setMemories([]);
     setEnrollmentTokens([]);
     setEnrollmentTokensLoaded(false);
     setRevealedEnrollmentToken(null);
@@ -173,9 +168,10 @@ export function App() {
       }
       if (meResult.value.ok) {
         const data = await meResult.value.json().catch(() => null);
-        if (data?.ok && data?.tenant_id && data?.identity) setIdentity(data);
-      }
-    }
+        if (!data?.ok || !data?.tenant_id || !data?.identity) throw new Error("session_invalid");
+        setIdentity(data);
+      } else throw new Error("identity_unavailable");
+    } else throw new Error("identity_unavailable");
     if (billingResult.status === "fulfilled" && billingResult.value.ok) {
       const data = await billingResult.value.json().catch(() => ({}));
       setBilling(data);
@@ -237,35 +233,10 @@ export function App() {
     }
   }
 
-  async function loadTelemetry(authToken: string) {
-    setTelemetryLoading((prev) => prev && !telemetryLoaded ? prev : prev);
-    if (!telemetryLoaded) setTelemetryLoading(true);
-    const headers = { Authorization: `Bearer ${authToken}` };
-    const [runsRes, memRes] = await Promise.allSettled([
-      fetch("/api/telemetry/tool-runs?limit=20", { headers }),
-      fetch("/api/telemetry/memory?limit=20", { headers }),
-    ]);
-    if (runsRes.status === "fulfilled" && runsRes.value.ok) {
-      const data = await runsRes.value.json().catch(() => ({}));
-      if (Array.isArray(data.tool_runs)) setToolRuns(data.tool_runs);
-    }
-    if (memRes.status === "fulfilled" && memRes.value.ok) {
-      const data = await memRes.value.json().catch(() => ({}));
-      if (Array.isArray(data.memories)) setMemories(data.memories);
-    }
-    setTelemetryLoaded(true);
-    setTelemetryLoading(false);
-  }
-
   useEffect(() => {
-    if (!token || !verified) return;
-    void loadTelemetry(token).catch((err) => reportClientError("loadTelemetry", err));
-    void loadEnrollmentTokens(token);
-    const timer = window.setInterval(() => {
-      void loadTelemetry(token).catch((err) => reportClientError("loadTelemetry", err));
-    }, 4000);
-    return () => window.clearInterval(timer);
-  }, [token, verified]);
+    if (token && verified && identity?.identity && identity.identity.role !== "member")
+      void loadEnrollmentTokens(token);
+  }, [token, verified, identity]);
 
   useEffect(() => {
     if (!token) {
@@ -738,7 +709,7 @@ export function App() {
   const displayRole = identity?.identity?.role || "Unavailable";
   const nav = [
     { key: "overview" as const, label: "Overview", icon: (<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>) },
-    { key: "channels" as const, label: "Channels", icon: (<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>) },
+    { key: "channels" as const, label: "Connections", icon: (<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>) },
     { key: "chat" as const, label: "Chat", icon: (<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>) },
     { key: "billing" as const, label: "Billing", icon: (<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/></svg>) },
   ];
@@ -763,8 +734,6 @@ export function App() {
       setIdentity(null);
       setBilling(null);
       setConnector(null);
-      setToolRuns([]);
-      setMemories([]);
       setEnrollmentTokens([]);
       setEnrollmentTokensLoaded(false);
       setRevealedEnrollmentToken(null);
@@ -778,28 +747,29 @@ export function App() {
       setBusy(false);
     }
   }
-  if (identity?.identity?.role === "member") {
+  if (!identity?.identity) return <main className="blank">Verifying access… <button onClick={signOut}>Sign out</button></main>;
+  if (identity.identity.role === "member") {
     return <main className="mx-auto max-w-4xl p-6">
       <button onClick={signOut} disabled={busy}>Sign out</button>
-      <WebChatConsole token={token} onInvalidIdentity={clearAuthState} reportClientError={reportClientError} />
+      <WebChatConsole key={token} token={token} onInvalidIdentity={clearAuthState} reportClientError={reportClientError} />
     </main>;
   }
   const healthOk = verified;
   const viewTitle = tab.charAt(0).toUpperCase() + tab.slice(1);
 
   return (
-    <div className="min-h-screen bg-[#f8fafc] font-['Inter',sans-serif] text-slate-900">
+    <div className="workspace min-h-screen bg-[#f8fafc] font-['Inter',sans-serif] text-slate-900">
       <div className="flex min-h-screen">
-        <aside className="fixed inset-y-0 left-0 z-20 flex w-[240px] flex-col border-r border-[#e2e8f0] bg-white">
+        <aside className="rail fixed inset-y-0 left-0 z-20 flex w-[240px] flex-col border-r border-[#e2e8f0] bg-white">
           <div className="px-5 py-5">
-            <p className="font-display text-[20px] font-semibold tracking-tight text-slate-900">Sifi</p>
-            <p className="mt-1 text-[11px] tracking-wide text-slate-500">Intelligence workspace</p>
+            <div className="wordmark"><span aria-hidden><i/><i/><i/></span>Sifi</div>
+            <p className="mt-1 text-[11px] tracking-wide text-slate-500">Server operations</p>
           </div>
           <nav className="flex-1 space-y-1 px-3 py-2">
             {nav.map((item) => {
               const active = tab === item.key;
               return (
-                <button key={item.key} onClick={() => setTab(item.key)} className={`group relative flex w-full items-center gap-3 rounded-md px-3 py-2 text-sm ${active ? "bg-slate-100 font-medium text-slate-900" : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"}`}>
+                <button aria-current={active?"page":undefined} key={item.key} onClick={() => setTab(item.key)} className={`group relative flex w-full items-center gap-3 rounded-md px-3 py-2 text-sm ${active ? "bg-slate-100 font-medium text-slate-900" : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"}`}>
                   {active && <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full bg-slate-900" />}
                   <span className={active ? "text-slate-900" : "text-slate-500 group-hover:text-slate-700"}>{item.icon}</span>
                   <span>{item.label}</span>
@@ -823,7 +793,7 @@ export function App() {
           </div>
         </aside>
 
-        <div className="ml-[240px] flex min-w-0 flex-1 flex-col">
+        <div className="workarea ml-[240px] flex min-w-0 flex-1 flex-col">
           <header className="sticky top-0 z-10 flex h-14 items-center justify-between border-b border-[#e2e8f0] bg-white px-6">
             <div className="flex items-center gap-2 text-sm">
               <span className="text-slate-500">Workspace</span>
@@ -929,156 +899,8 @@ export function App() {
           </div>
         )}
 
-        {tab === "overview" && (
-          <div className="space-y-6">
-            <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-              {[
-                { label: "Connected channels", value: String(activeCount), sub: "Messaging channels linked", icon: "channels" },
-                { label: "Enrollment keys", value: String(enrollmentTokens.filter((t) => t.status === "active").length), sub: "Active server keys", icon: "keys" },
-                { label: "Connected scopes", value: connector ? String(connector.scopes.length) : "--", sub: connector ? "Connector policy" : "Policy unavailable", icon: "scopes" },
-                { label: "Workspace role", value: (identity?.identity?.role || "Unavailable"), sub: "Workspace access", icon: "role" },
-              ].map((k) => (
-                <div key={k.label} className="rounded-sm border border-[#e2e8f0] bg-white p-4 shadow-xs">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-slate-500">{k.label}</p>
-                      <p className="mt-2 font-display text-2xl font-semibold tabular-nums text-slate-900">{k.value}</p>
-                      <p className="mt-1 text-xs text-slate-500 capitalize">{k.sub}</p>
-                    </div>
-                    <div className="flex h-8 w-8 items-center justify-center rounded-sm border border-slate-200 bg-slate-50 text-slate-600">
-                      {k.icon === "keys" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9m-3 3 2 2m-5-1 2 2"/></svg>}
-                      {k.icon === "channels" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M4 6h16M4 12h16M4 18h10"/></svg>}
-                      {k.icon === "scopes" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><circle cx="12" cy="12" r="3"/><path d="M3 12h3m12 0h3M12 3v3m0 12v3"/></svg>}
-                      {k.icon === "role" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M20 21a8 8 0 0 0-16 0"/><circle cx="12" cy="7" r="4"/></svg>}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </section>
-
-            <section className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
-              <div className="flex items-center justify-between border-b border-[#e2e8f0] px-5 py-4">
-                <div>
-                  <h3 className="font-display text-sm font-semibold text-slate-900">Channels</h3>
-                  <p className="mt-1 text-xs text-slate-500">Connected messaging channels for your workspace.</p>
-                </div>
-                <button onClick={() => setTab("channels")} className="rounded-sm border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50">Manage channels</button>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-sm">
-                  <thead className="bg-slate-50 text-[11px] uppercase tracking-[0.06em] text-slate-500">
-                    <tr>
-                      <th className="px-5 py-3 font-medium">Channel</th>
-                      <th className="px-5 py-3 font-medium">Status</th>
-                      <th className="px-5 py-3 font-medium text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {[
-                      { name: "Web", status: "active" as const },
-                      { name: "Telegram", status: connected.telegram ? "active" as const : "disconnected" as const },
-                      { name: "Slack", status: connected.slack ? "active" as const : "disconnected" as const },
-                      { name: "Discord", status: connected.discord ? "active" as const : "disconnected" as const },
-                    ].map((row) => (
-                      <tr key={row.name} className="text-slate-700">
-                        <td className="px-5 py-3">
-                          <div className="flex items-center gap-3">
-                            <span className="flex h-8 w-8 items-center justify-center rounded-sm border border-slate-200 bg-slate-50 text-slate-600">
-                              {row.name === "Web" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>}
-                              {row.name === "Telegram" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>}
-                              {row.name === "Slack" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M14 6a2 2 0 1 1 4 0v6a2 2 0 1 1-4 0zM4 14a2 2 0 1 1 0-4h6a2 2 0 1 1 0 4z"/><path d="M10 18a2 2 0 1 1-4 0v-6a2 2 0 1 1 4 0zM20 10a2 2 0 1 1 0 4h-6a2 2 0 1 1 0-4z"/></svg>}
-                              {row.name === "Discord" && <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M8 9h.01M16 9h.01"/><path d="M7 16s1.5 2 5 2 5-2 5-2"/><path d="M15 5 17 7l3-1 1 10-4 3-2-2H9l-2 2-4-3L4 6l3 1 2-2z"/></svg>}
-                            </span>
-                            <span className="font-medium text-slate-900">{row.name}</span>
-                          </div>
-                        </td>
-                        <td className="px-5 py-3">
-                          <span className={`inline-flex items-center gap-1.5 rounded-sm px-2 py-1 text-[11px] font-medium ${row.status === "active" ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-600"}`}>
-                            <span className={`h-1.5 w-1.5 rounded-full ${row.status === "active" ? "bg-emerald-500" : "bg-slate-400"}`} />
-                            {row.status === "active" ? "Active" : "Disconnected"}
-                          </span>
-                        </td>
-                        <td className="px-5 py-3 text-right">
-                          <button onClick={() => setTab("channels")} className="rounded-sm border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50">Manage</button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-
-            <section className="grid gap-6 xl:grid-cols-2">
-              <div className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
-                <div className="border-b border-[#e2e8f0] px-5 py-4">
-                  <h3 className="font-display text-sm font-semibold text-slate-900">Tool runs</h3>
-                  <p className="mt-1 text-xs text-slate-500">Recent workspace activity.</p>
-                </div>
-                <div className="max-h-[340px] overflow-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="sticky top-0 bg-slate-50 text-[11px] uppercase tracking-[0.06em] text-slate-500">
-                      <tr><th className="px-5 py-3 font-medium">Tool</th><th className="px-5 py-3 font-medium">Status</th><th className="px-5 py-3 font-medium">Timestamp</th></tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {telemetryLoading && !telemetryLoaded ? (
-                        <tr><td colSpan={3} className="px-5 py-10 text-center text-sm text-slate-500">Loading telemetry...</td></tr>
-                      ) : toolRuns.length === 0 ? (
-                        <tr><td colSpan={3} className="px-5 py-10">
-                          <div className="flex flex-col items-center text-center">
-                            <div className="flex h-9 w-9 items-center justify-center rounded-sm border border-slate-200 bg-slate-50 text-slate-500"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg></div>
-                            <p className="mt-3 text-sm font-medium text-slate-700">No recent activity</p>
-                            <p className="mt-1 text-xs text-slate-500">Tool activity will appear here when runs are recorded.</p>
-                          </div>
-                        </td></tr>
-                      ) : toolRuns.map((r) => (
-                        <tr key={r.id} className="text-slate-700">
-                          <td className="px-5 py-3 font-mono-ui text-[11px] text-slate-800">{r.tool_name}</td>
-                          <td className="px-5 py-3"><span className={`inline-flex rounded-sm px-2 py-0.5 text-[11px] font-medium ${r.status === "success" ? "bg-emerald-50 text-emerald-700" : r.status === "failed" ? "bg-rose-50 text-rose-700" : "bg-slate-100 text-slate-600"}`}>{r.status}</span></td>
-                          <td className="px-5 py-3 font-mono-ui text-[11px] tabular-nums text-slate-500">{r.created_at ? new Date(r.created_at).toLocaleString() : "—"}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              <div className="rounded-sm border border-[#e2e8f0] bg-white shadow-xs">
-                <div className="border-b border-[#e2e8f0] px-5 py-4">
-                  <h3 className="font-display text-sm font-semibold text-slate-900">Memory records</h3>
-                  <p className="mt-1 text-xs text-slate-500">Saved workspace context.</p>
-                </div>
-                <div className="max-h-[340px] overflow-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="sticky top-0 bg-slate-50 text-[11px] uppercase tracking-[0.06em] text-slate-500">
-                      <tr><th className="px-5 py-3 font-medium">Key / Scope</th><th className="px-5 py-3 font-medium">Updated</th></tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {telemetryLoading && !telemetryLoaded ? (
-                        <tr><td colSpan={2} className="px-5 py-10 text-center text-sm text-slate-500">Loading telemetry...</td></tr>
-                      ) : memories.length === 0 ? (
-                        <tr><td colSpan={2} className="px-5 py-10">
-                          <div className="flex flex-col items-center text-center">
-                            <div className="flex h-9 w-9 items-center justify-center rounded-sm border border-slate-200 bg-slate-50 text-slate-500"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><ellipse cx="12" cy="5" rx="8" ry="2"/><path d="M4 5v7c0 1.1 3.6 2 8 2s8-.9 8-2V5"/><path d="M4 12v7c0 1.1 3.6 2 8 2s8-.9 8-2v-7"/></svg></div>
-                            <p className="mt-3 text-sm font-medium text-slate-700">No saved context yet</p>
-                            <p className="mt-1 text-xs text-slate-500">Saved context will appear here when available.</p>
-                          </div>
-                        </td></tr>
-                      ) : memories.map((m) => (
-                        <tr key={m.id} className="text-slate-700 align-top">
-                          <td className="px-5 py-3">
-                            <p className="font-mono-ui text-[11px] text-slate-800">{m.memory_key || "memory"}</p>
-                            <p className="mt-1 line-clamp-2 text-xs text-slate-500">{m.content}</p>
-                          </td>
-                          <td className="px-5 py-3 whitespace-nowrap font-mono-ui text-[11px] tabular-nums text-slate-500">{m.created_at ? new Date(m.created_at).toLocaleString() : "—"}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </section>
-          </div>
-        )}
+        {tab === "overview" && <Fleet key={token} token={token}
+          openChat={()=>setTab("chat")} enroll={()=>setTab("channels")} />}
 
         {tab === "channels" && (
           <div className="space-y-6">
@@ -1232,7 +1054,7 @@ export function App() {
         )}
 
         {tab === "chat" && (
-          <WebChatConsole
+          <WebChatConsole key={token}
             token={token}
             onInvalidIdentity={() => setNotice("Your session has expired. Please sign in again.")}
             reportClientError={reportClientError}

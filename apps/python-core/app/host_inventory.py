@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .db import tenant_conn
+from .guardrails import redact_secrets
 
 logger = logging.getLogger("sifi.python_core.host_inventory")
 
@@ -17,7 +18,6 @@ HOST_FIELDS = (
 ENROLL_HINT = (
     "No host is enrolled to this workspace yet. "
     "Enroll a server with `sudo sifi-agent enroll` and paste your enrollment token at the hidden prompt. "
-    "and its host inventory will appear here."
 )
 
 _REDACT_TOKEN_RE = re.compile(r"\b(sifi_tok|sifi_host|sifi_enroll)_[A-Za-z0-9_-]+\b")
@@ -26,7 +26,7 @@ _REDACT_TOKEN_RE = re.compile(r"\b(sifi_tok|sifi_host|sifi_enroll)_[A-Za-z0-9_-]
 def _as_text(value: Any, limit: int = 200) -> str:
     if value is None:
         return ""
-    return _REDACT_TOKEN_RE.sub("<redacted>", str(value).strip())[:limit]
+    return redact_secrets(_REDACT_TOKEN_RE.sub("<redacted>", str(value).strip()), limit=limit)
 
 
 def _as_list(value: Any, limit: int = 30) -> list[str]:
@@ -161,9 +161,13 @@ def host_inventory_context(hosts: list[dict[str, Any]], limit: int = 1800) -> st
     summary = summarize_host_inventory(hosts)
     if not summary["hosts"]:
         return "Host inventory: no host enrolled to this tenant. Do not claim any server OS, services, or containers."
-    text = f"Host inventory (tenant-scoped, {summary['enrolled_hosts']} enrolled): " + repr(summary["hosts"][:5])
-    from .guardrails import redact_secrets
-    return redact_secrets(text, limit=limit).replace("[REDACTED]", "<redacted>")
+    # No raw evidence, listener addresses, identifiers or remediation commands.
+    facts = [{"hostname": h["hostname"], "os": h["os"]["name"],
+              "failed": len(h["failed_units"]), "posture": h["security"]["posture"],
+              "alerts": [f["title"] for f in h["security"]["findings"]
+                         if f["severity"] in {"critical", "high"}][:3]}
+             for h in summary["hosts"][:5]]
+    return redact_secrets(str(facts), limit=limit)
 
 
 _HOST_CONTEXT_RE = re.compile(
@@ -186,7 +190,7 @@ def is_host_question(text: str) -> bool:
     q = _as_text(text, 1000)
     if not q:
         return False
-    return bool(_HOST_CONTEXT_RE.search(q))
+    return bool(_HOST_CONTEXT_RE.search(q) or re.search(r"\b(uptime|up time|memory usage|disk usage)\b",q,re.I))
 
 
 def answer_host_question(text: str, hosts: list[dict[str, Any]]) -> str | None:
@@ -195,6 +199,21 @@ def answer_host_question(text: str, hosts: list[dict[str, Any]]) -> str | None:
         return None
     if not hosts:
         return ENROLL_HINT
+    if re.search(r"\b(uptime|up time|memory usage|disk usage)\b", q, re.I):
+        match = [h for h in hosts if h.get("hostname") and h["hostname"].lower() in q.lower()]
+        if len(hosts) > 1 and len(match) != 1:
+            return "Which host? " + ", ".join(_as_text(h.get("hostname")) for h in hosts[:5])
+        host = (match or hosts)[0]
+        metrics = _probe_section(host.get("probe_json"), "resources")
+        for label in ("memory", "disk"):
+            if label+" usage" in q.lower():
+                pct = metrics.get(label+"_percent")
+                return f"{label.title()} · {pct}% used" if type(pct) is int and 0<=pct<=100 else "Usage unavailable."
+        seconds = metrics.get("uptime_seconds")
+        if type(seconds) is not int or seconds < 0:
+            return "Uptime hasn’t been reported yet."
+        days, rem = divmod(seconds, 86400)
+        return f"Uptime · {days}d {rem//3600}h {rem%3600//60}m at last sample."
     items = [summarize_host(h) for h in hosts]
     primary = items[0]
     os_info = primary["os"]
@@ -202,11 +221,10 @@ def answer_host_question(text: str, hosts: list[dict[str, Any]]) -> str | None:
     os_label = f"{os_info['name']} {os_info['version_id']}".strip()
 
     if _OS_RE.search(q):
-        parts = [f"Enrolled host `{name}` is running {os_label} (id={os_info['id']}, arch={os_info['arch'] or 'unknown'}, kernel={os_info['kernel'] or 'unknown'})."]
-        if os_info["id_like"]:
-            parts.append(f"OS family: {os_info['id_like']}.")
-        parts.append(f"Last probe: {primary['last_probe_at']}.")
-        return " ".join(parts)
+        if "kernel" in q.lower():
+            return f"Kernel · {os_info['kernel'] or 'unknown'}"
+        label = os_info["name"] if os_info["version_id"] in os_info["name"] else os_label
+        return f"{label} · {os_info['arch'] or 'unknown architecture'}"
 
     if _PROBE_RE.search(q):
         return (
@@ -256,10 +274,6 @@ def answer_host_question(text: str, hosts: list[dict[str, Any]]) -> str | None:
         parts.append(f"Last probe: {primary['last_probe_at']}.")
         return " ".join(parts)
 
-    lines = [f"Enrolled hosts ({len(items)}):"]
-    for item in items[:5]:
-        lines.append(
-            f"- `{item['hostname']}`: {os_label}, init={item['init']}, pkg={item['pkg_manager']}, "
-            f"docker_socket={item['docker']['socket_accessible']}, last_probe={item['last_probe_at']}"
-        )
-    return "\n".join(lines)
+    if len(items) == 1:
+        return f"{name} · Last heartbeat {primary['last_heartbeat_at'] or 'unknown'}"
+    return f"{len(items)} enrolled hosts · " + ", ".join(item["hostname"] for item in items[:5])
